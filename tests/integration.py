@@ -631,6 +631,7 @@ def gtk_checks(conn, made):
     check(pump(20, lambda: window.display is not None), "guest screen opened over SPICE")
     check(window.accel not in Gtk.accel_groups_from_object(window), "no shortcuts while on the guest screen")
     check(window.display is not None and window.display.get_property("resize-guest"), "guest resizes to the window")
+    capture_and_release(Gtk, window, pump, "SPICE")
     event = Gdk_event(Gtk, window, "F12")
     window.on_key(window, event)
     pump(0.3)
@@ -668,6 +669,7 @@ def gtk_checks(conn, made):
     pump(0.2)
     window.open_guest()
     check(pump(20, lambda: window.vnc is not None and window.vnc.is_open()), "guest screen opened over VNC")
+    capture_and_release(Gtk, window, pump, "VNC")
     window.leave_guest()
     pump(0.3)
     if linux.isActive():
@@ -732,6 +734,22 @@ def tab_circle(Gtk, dialog, pump):
     dialog.on_key(dialog, event.key)
     pump(0.05)
     check(dialog.categories.get_selected_row().get_index() == 1, "Control+Page Down goes to the next category")
+
+
+def capture_and_release(Gtk, window, pump, kind):
+    """Control+Alt+G captures the keyboard into the guest screen, and the
+    program says so; leaving the screen ends the capture."""
+    from gi.repository import Gdk
+    window.present()
+    pump(0.5)
+    event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+    event.key.keyval = Gdk.KEY_g
+    event.key.state = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK
+    event.key.window = window.get_window()
+    already = window.captured
+    handled = window.on_key(window, event.key)
+    check(handled or already, f"Control+Alt+G is taken by the program on the {kind} screen")
+    check(pump(5, lambda: window.captured), f"Control+Alt+G captures the keyboard ({kind})")
 
 
 def Gdk_event(Gtk, window, key):

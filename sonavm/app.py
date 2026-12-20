@@ -49,6 +49,7 @@ class Window(Gtk.ApplicationWindow):
         self.session = self.display = self.audio = self.vnc = None
         self.terminal = self.console_pid = None
         self.fullscreen_on = False
+        self.captured = False
         self.set_default_size(860, 580)
         self.accel = Gtk.AccelGroup()
         self.add_accel_group(self.accel)
@@ -82,12 +83,15 @@ class Window(Gtk.ApplicationWindow):
         self.tree.get_selection().connect("changed", lambda *_: self.update_sensitivity())
         self.tree.connect("row-activated", lambda *_: self.open_guest())
         inner.add(Gtk.Label(label="Press Enter to start a machine or open its screen. On the guest screen, "
-                                  "Shift+F12 returns here. F1 lists the keys.", xalign=0, wrap=True))
+                                  "Control+Alt+G captures the keyboard and mouse, Control and Alt together "
+                                  "release them, and Shift+F12 returns here. F1 lists the keys.",
+                            xalign=0, wrap=True))
 
         self.guest = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.stack.add_named(self.guest, "guest")
         self.guest_bar = Gtk.Box(spacing=6)
         # No mnemonics here: Alt with a letter belongs to the guest.
+        self.guest_bar.add(self.plain_button("Capture keyboard and mouse (Control+Alt+G)", self.capture))
         self.guest_bar.add(self.plain_button("Return to machines (Shift+F12)", self.leave_guest))
         self.guest_bar.add(self.plain_button("Full screen (Shift+F11)", self.toggle_fullscreen))
         keys = Gtk.MenuButton(label="Send key")
@@ -509,15 +513,22 @@ class Window(Gtk.ApplicationWindow):
         vnc.set_scaling(True)
         vnc.set_allow_resize(resize)
         vnc.set_keyboard_grab(True)
+        vnc.set_pointer_grab(True)
+        # Control and Alt pressed together, alone, release the capture.
+        vnc.set_grab_keys(GtkVnc.GrabSequence.new_from_string("Control_L+Alt_L"))
+        vnc.connect("vnc-keyboard-grab", lambda widget: widget is self.vnc and self.on_grab(True))
+        vnc.connect("vnc-keyboard-ungrab", lambda widget: widget is self.vnc and self.on_grab(False))
+        vnc.connect("vnc-pointer-grab", lambda widget: widget is self.vnc and self.on_grab(True))
+        vnc.connect("vnc-pointer-ungrab", lambda widget: widget is self.vnc and self.on_grab(False))
         vnc.connect("vnc-disconnected", lambda widget: widget is self.vnc and self.leave_guest())
-        name(vnc, "Guest screen. Shift+F12 returns to the machine list.")
+        name(vnc, "Guest screen. Control+Alt+G captures the keyboard and mouse. Shift+F12 returns to the machine list.")
         self.usb_button.set_visible(False)
         self.enter_guest(domain)
         self.guest.pack_end(vnc, True, True, 0)
         vnc.show()
         vnc.open_fd(fd)
         vnc.grab_focus()
-        announce(self, "Guest screen. Shift plus F12 returns to virtual machines.")
+        announce(self, "Guest screen. Control Alt G captures the keyboard. Shift plus F12 returns to virtual machines.")
 
     def enter_guest(self, domain):
         self.show_page("guest")
@@ -530,13 +541,17 @@ class Window(Gtk.ApplicationWindow):
             GObject.Object.connect(channel, "channel-event", self.channel_event, session)
         elif isinstance(channel, Spice.DisplayChannel) and self.display is None:
             self.display = SpiceClientGtk.Display.new(session, channel.get_property("channel-id"))
-            name(self.display, "Guest screen. Shift+F12 returns to the machine list.")
+            name(self.display, "Guest screen. Control+Alt+G captures the keyboard and mouse. Shift+F12 returns to the machine list.")
             self.display.set_property("scaling", True)
             self.display.set_property("resize-guest", self.resize_guest)
+            # Control and Alt pressed together, alone, release the capture.
+            self.display.set_grab_keys(SpiceClientGtk.GrabSequence.new_from_string("Control_L+Alt_L"))
+            self.display.connect("keyboard-grab", lambda widget, on: widget is self.display
+                                 and self.on_grab(bool(on)))
             self.guest.pack_end(self.display, True, True, 0)
             self.display.show()
             self.display.grab_focus()
-            announce(self, "Guest screen. Shift plus F12 returns to virtual machines.")
+            announce(self, "Guest screen. Control Alt G captures the keyboard. Shift plus F12 returns to virtual machines.")
         elif isinstance(channel, Spice.PlaybackChannel):
             self.audio = Spice.Audio.get(session, None)
 
@@ -561,6 +576,49 @@ class Window(Gtk.ApplicationWindow):
         dialog.destroy()
         self.focus_guest()
 
+    def capture(self):
+        """Control+Alt+G: every key and the mouse go to the guest, also
+        Alt+Tab, the Windows key and the screen reader's keys, until
+        Control and Alt are pressed together alone (or Shift+F12). The
+        guest screen only takes the keyboard while the mouse pointer is
+        over it, so the pointer is moved there first."""
+        widget = self.display or self.vnc
+        if widget is None:
+            return
+        if self.captured:
+            announce(self, "Already captured. Press Control and Alt together to release.")
+            return
+        widget.grab_focus()
+        top = widget.get_toplevel()
+        alloc = widget.get_allocation()
+        point = widget.translate_coordinates(top, alloc.width // 2, alloc.height // 2)
+        gdk_window = top.get_window()
+        if point is None or gdk_window is None:
+            return
+        origin = gdk_window.get_origin()
+        ox, oy = origin[-2], origin[-1]
+        pointer = Gdk.Display.get_default().get_default_seat().get_pointer()
+        pointer.warp(top.get_screen(), ox + point[0], oy + point[1])
+        if widget is self.vnc:
+            # The VNC viewer can be told to capture at once.
+            widget.force_grab(True)
+        GLib.timeout_add(800, self.check_capture)
+
+    def check_capture(self):
+        if not self.captured and (self.display or self.vnc):
+            announce(self, "The keyboard could not be captured. Click into the guest screen, or try "
+                           "Control+Alt+G again.")
+        return False
+
+    def on_grab(self, on):
+        if on == self.captured:
+            return
+        self.captured = on
+        if on:
+            announce(self, "Keyboard and mouse captured. Press Control and Alt together to release.")
+        else:
+            announce(self, "Keyboard released.")
+
     def focus_guest(self):
         widget = self.display or self.vnc
         if widget:
@@ -579,6 +637,10 @@ class Window(Gtk.ApplicationWindow):
 
     def on_key(self, _, event):
         page = self.stack.get_visible_child_name()
+        if (page == "guest" and event.keyval in (Gdk.KEY_g, Gdk.KEY_G) and event.state & CTRL
+                and event.state & ALT and not event.state & SHIFT and not self.captured):
+            self.capture()
+            return True
         if page == "library" or not event.state & SHIFT or event.state & (CTRL | ALT):
             return False
         if event.keyval == Gdk.KEY_F12:
@@ -593,6 +655,7 @@ class Window(Gtk.ApplicationWindow):
         return False
 
     def leave_guest(self, quiet=False):
+        self.captured = False
         session, self.session = self.session, None
         if self.fullscreen_on:
             self.toggle_fullscreen()

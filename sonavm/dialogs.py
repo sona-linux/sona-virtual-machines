@@ -399,6 +399,10 @@ Control+Shift+T: take a snapshot. Control+Shift+H: snapshots.
 F2: rename. Delete: delete. Control+Q: quit. F1: this list.
 
 On the guest screen:
+Control+Alt+G: capture the keyboard and mouse. Every key then goes to the
+guest, also Alt+Tab, the Windows key and screen reader keys, so a screen
+reader inside the guest gets them.
+Control and Alt pressed together, alone: release the keyboard and mouse.
 Shift+F12: back to the machine list; the keyboard is free again.
 Shift+F11: full screen on or off.
 Every other key goes to the guest.
