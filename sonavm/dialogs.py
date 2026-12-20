@@ -55,11 +55,17 @@ class NewMachineDialog(Gtk.Dialog):
         self.arch.set_active_id(host.host_arch()) or self.arch.set_active(0)
         self.firmware = form.add("_Firmware", combo(mx.FIRMWARES))
         self.tpm = form.check("_TPM 2.0, emulated (Windows 11 needs it)")
+        self.drivers = form.check("Add the Windows dri_vers disc (virtio-win, downloaded once, about 700 MB)")
+        self.drivers_note = form.add_wide(note(
+            "The drivers disc goes into a second CD drive. After Windows is installed, run "
+            "virtio-win-guest-tools.exe from it to install every driver and the guest agent at once. "
+            "Help, Guest tools says how."))
         self.memory = form.add("_Memory in MiB", spin(256, 1048576, 256, 4096))
         self.vcpus = form.add("_Processors", spin(1, 512, 1, 2))
         self.size = None
         if not importing:
             self.size = form.add("Disk si_ze in GiB", spin(1, 65536, 5, 40))
+        self.windows = None
         self.os.connect("changed", lambda *_: self.os_changed())
         if importing:
             self.name.set_text(plan["name"])
@@ -74,9 +80,16 @@ class NewMachineDialog(Gtk.Dialog):
             self.iso.set_text(str(MINT_ISO))
         self.created = None
         self.show_all()
+        self.os_changed()
         self.name.grab_focus()
 
     def os_changed(self):
+        windows = (self.os.get_active_id() or "").startswith("windows")
+        self.drivers.set_visible(windows)
+        self.drivers_note.set_visible(windows)
+        if windows != self.windows:
+            self.drivers.set_active(windows)
+            self.windows = windows
         if self.os.get_active_id() == "windows11":
             self.firmware.set_active_id("uefi-secure")
             self.tpm.set_active(True)
@@ -120,6 +133,11 @@ class NewMachineDialog(Gtk.Dialog):
                 mx.valid_name(spec["name"])
                 if machines.name_taken(self.conn, spec["name"].strip()):
                     raise ValueError(f"There is already a machine named {spec['name'].strip()}.")
+                if self.drivers.get_visible() and self.drivers.get_active():
+                    disc = get_drivers_disc(self)
+                    if not disc:
+                        continue
+                    spec["isos"] = [iso for iso in spec["isos"] if iso] + [disc]
                 if self.plan:
                     in_place = bool(self.in_place and self.in_place.get_active())
                     _, exc = run_job(self, "Importing disks", "Copying the disks into QCOW2 files.",
@@ -427,13 +445,67 @@ def shortcuts(parent):
     dialog.destroy()
 
 
+DRIVERS_HOW = """To install every Windows driver and the guest agent at once, in Windows:
+1. Press Windows+R. The Run box opens.
+2. Type the drive letter of the drivers disc, a colon, a backslash and virtio-win-guest-tools.exe, for example E:\\virtio-win-guest-tools.exe, and press Enter. The drivers disc is usually the letter after the installer disc: D or E. If the letter is wrong, Windows says it cannot find the file; try the next letter. Or press Windows+E, choose This PC, and open the drive called virtio-win.
+3. Windows asks whether the program may make changes. Press Alt+Y for Yes.
+4. In the installer, tick "I agree to the license terms and conditions" with Space, then press Enter on Install. It takes a minute or two.
+5. Press Enter on Close, and restart Windows.
+Afterwards the network, disks, clipboard sharing, screen resizing and Machine information all work at their best."""
+
+
+def get_drivers_disc(parent):
+    """The Windows drivers disc, downloaded once with its progress said.
+    Returns its path, or None if it could not be had."""
+    have = host.drivers_disc()
+    if have:
+        return have
+    target = host.virtio_win_path()
+    url = host.virtio_win_url()
+    _, exc = run_job(parent, "Downloading the Windows drivers disc",
+                     "Downloading the Windows drivers disc (virtio-win, about 700 MB) from fedorapeople.org. "
+                     "This happens once; afterwards every Windows machine uses the same disc. If it stops, "
+                     "the next try goes on where it stopped.",
+                     lambda progress, cancelled: host.download(url, target, progress, cancelled,
+                                                               check=host.is_virtio_win))
+    if exc:
+        if not isinstance(exc, InterruptedError):
+            error(parent, f"The Windows drivers disc could not be downloaded: {exc}")
+        else:
+            message(parent, str(exc))
+        return None
+    announce(parent, "The Windows drivers disc is downloaded.")
+    return host.drivers_disc()
+
+
+def insert_drivers_disc(parent, conn, domain, root=None):
+    """Download if needed, put the drivers disc into a drive, and say how
+    to install the drivers. ROOT: the settings window's copy."""
+    disc = get_drivers_disc(parent)
+    if not disc:
+        return None
+    try:
+        target = machines.insert_disc(conn, domain, disc, root)
+    except (libvirt.libvirtError, ValueError, KeyError) as exc:
+        error(parent, exc)
+        return None
+    announce(parent, f"Windows drivers disc in drive {target}")
+    message(parent, f"The Windows drivers disc is in drive {target}.", secondary=DRIVERS_HOW)
+    return target
+
+
 GUEST_TOOLS = """Guest tools make the machine work like VMware Tools: a shared clipboard, the screen size following the window, a clean shut down and the guest's address in Machine information.
 
 Linux guest: install spice-vdagent and qemu-guest-agent. On Debian, Ubuntu and Mint: sudo apt install spice-vdagent qemu-guest-agent. On Fedora: sudo dnf install spice-vdagent qemu-guest-agent. On Arch: sudo pacman -S spice-vdagent qemu-guest-agent. Then restart the guest.
 
-Windows guest: download the virtio-win disc (virtio-win.iso, from the Fedora project), put it in the CD or DVD drive in Settings, and run virtio-win-guest-tools.exe from it. It brings the VirtIO drivers, the QEMU guest agent and the SPICE agent. For shared folders also install WinFsp and start the VirtIO-FS service.
+Windows guest: the Windows drivers disc (virtio-win, from the Fedora project) has every driver Windows needs in a virtual machine, the QEMU guest agent and the SPICE agent, like VMware Tools. New Windows machines get it in a second CD drive. For other machines choose Machine, Insert Windows drivers disc (it is downloaded once, about 700 MB, and works while the machine runs). For shared folders also install WinFsp and start the VirtIO-FS service.
+
+DRIVERS_HOW_HERE
 
 Text console: in a Linux guest the serial console is ttyS0. Many systems start a login on it by themselves; otherwise run sudo systemctl enable --now serial-getty@ttyS0.service in the guest."""
+
+
+GUEST_TOOLS = GUEST_TOOLS.replace("DRIVERS_HOW_HERE", DRIVERS_HOW)
 
 
 def guest_tools(parent):

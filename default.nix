@@ -5,8 +5,9 @@ let
   # Programs the window and the libvirt session service it starts use:
   # QEMU for every architecture (qemu-system-*, qemu-img), the TPM
   # emulator, virtiofsd for shared folders, passt for port forwarding,
-  # virsh for the text console, lspci-style names from hwdata.
-  tools = [ pkgs.libvirt pkgs.qemu pkgs.swtpm pkgs.virtiofsd pkgs.passt ];
+  # virsh for the text console, xorriso to make small discs,
+  # lspci-style names from hwdata.
+  tools = [ pkgs.libvirt pkgs.qemu pkgs.swtpm pkgs.virtiofsd pkgs.passt pkgs.xorriso ];
   firmware = "${pkgs.OVMFFull.fd}/share/qemu/firmware:${pkgs.qemu}/share/qemu/firmware";
 in pkgs.stdenvNoCC.mkDerivation {
   pname = "sona-virtual-machines";

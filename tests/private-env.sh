@@ -58,18 +58,41 @@ done
 
 Xvfb "$display" -screen 0 1280x800x24 -nolisten tcp >"$base/xvfb.log" 2>&1 &
 xvfb=$!
+# Ours: a process whose environment or command line points into the
+# private folder. Only this test can have such a process. libvirt starts
+# QEMU with a cleaned environment, so QEMU is known by its command line.
+ours() {
+  [ -r "/proc/$1/environ" ] || return 1
+  tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | grep -qx "XDG_RUNTIME_DIR=$base/run" && return 0
+  tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | grep -q "^$base/\|=$base/\|,$base/\|path=$base/\|$base/run" && return 0
+  return 1
+}
 cleanup() {
   status=$?
   for pidfile in "$base"/run/libvirt/qemu/*.pid "$base"/run/libvirt/*.pid; do
     [ -e "$pidfile" ] || continue
     pid=$(cat "$pidfile" 2>/dev/null || true)
     [ -n "$pid" ] || continue
-    if [ -r "/proc/$pid/environ" ] && tr '\0' '\n' < "/proc/$pid/environ" | grep -qx "XDG_RUNTIME_DIR=$base/run"; then
-      kill "$pid" 2>/dev/null || true
-    fi
+    if ours "$pid"; then kill "$pid" 2>/dev/null || true; fi
   done
   kill "$xvfb" 2>/dev/null || true
   wait "$xvfb" 2>/dev/null || true
+  sleep 1
+  left=""
+  for dir in /proc/[0-9]*; do
+    pid=${dir#/proc/}
+    case "$pid" in "$$"|"$PPID"|"$BASHPID") continue;; esac
+    if ours "$pid"; then left="$left $pid($(cat "$dir/comm" 2>/dev/null))"; kill "$pid" 2>/dev/null || true; fi
+  done
+  if [ -n "$left" ]; then
+    echo "Stopped leftover test processes:$left" >&2
+    sleep 2
+    for dir in /proc/[0-9]*; do
+      pid=${dir#/proc/}
+      case "$pid" in "$$"|"$PPID"|"$BASHPID") continue;; esac
+      if ours "$pid"; then echo "STILL RUNNING: $pid $(cat "$dir/comm" 2>/dev/null)" >&2; kill -9 "$pid" 2>/dev/null || true; fi
+    done
+  fi
   exit $status
 }
 trap cleanup EXIT

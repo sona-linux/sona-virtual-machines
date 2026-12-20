@@ -599,6 +599,27 @@ def set_media(root, target, path):
     return disk
 
 
+def cdrom_bus(root):
+    """The bus a new CD or DVD drive gets on this kind of machine."""
+    proc = get_processor(root)
+    if arch_is_x86(proc["arch"]):
+        return "sata" if "q35" in proc["machine"] else "ide"
+    return "scsi"
+
+
+def drive_for(root, path):
+    """The CD or DVD drive that already holds PATH, else the first empty
+    one, else None."""
+    drives = list_disks(root, "cdrom")
+    for drive in drives:
+        if path and drive["path"] == path:
+            return drive["target"]
+    for drive in drives:
+        if not drive["path"]:
+            return drive["target"]
+    return None
+
+
 def device_xml(node):
     """One device as a string for libvirt's update-device and attach."""
     return ET.tostring(node, encoding="unicode")

@@ -520,6 +520,7 @@ class CdromPage(DisksPage):
         self.add(scroll, True)
         self.buttons(button("_Choose disc file", self.choose), button("_Eject", lambda: self.media(None)),
                      button("_Add drive", self.add_drive), button("_Remove drive", self.remove_drive))
+        self.buttons(button("Insert _Windows drivers disc", self.drivers_disc))
         form = self.add(Form())
         self.bus = form.add("B_us", combo(mx.CDROM_BUSES))
         self.add(note("While the machine runs, Choose disc file and Eject change the disc at once. "
@@ -578,11 +579,14 @@ class CdromPage(DisksPage):
         self.load(target)
         announce(self.box, f"{Path(path).name} in drive {target}" if path else f"Drive {target} ejected")
 
+    def drivers_disc(self):
+        from . import dialogs
+        target = dialogs.insert_drivers_disc(self.win, self.win.conn, self.win.domain, root=self.root)
+        if target:
+            self.load(target)
+
     def add_drive(self):
-        proc = mx.get_processor(self.root)
-        bus = "sata" if mx.arch_is_x86(proc["arch"]) and "q35" in proc["machine"] else (
-            "ide" if mx.arch_is_x86(proc["arch"]) else "scsi")
-        target = mx.add_disk(self.root, None, "raw", bus, device="cdrom")
+        target = mx.add_disk(self.root, None, "raw", mx.cdrom_bus(self.root), device="cdrom")
         self.load(target)
         announce(self.box, f"Drive {target} added")
 

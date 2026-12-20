@@ -574,6 +574,65 @@ class VMware(unittest.TestCase):
             self.assertEqual((out / "disk1.vmdk").read_bytes(), b"not really a disk")
 
 
+def fake_iso(path, label):
+    """Enough of an ISO 9660 disc for the label check."""
+    data = bytearray(18 * 2048)
+    block = 16 * 2048
+    data[block] = 1
+    data[block + 1:block + 6] = b"CD001"
+    data[block + 40:block + 72] = label.encode().ljust(32)
+    Path(path).write_bytes(bytes(data))
+
+
+class DriversDisc(unittest.TestCase):
+    def test_label_and_download(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good = Path(folder, "served.iso")
+            fake_iso(good, "virtio-win-0.1.999")
+            self.assertEqual(host.iso_label(good), "virtio-win-0.1.999")
+            self.assertTrue(host.is_virtio_win(good))
+            other = Path(folder, "other.iso")
+            fake_iso(other, "LINUX MINT")
+            self.assertFalse(host.is_virtio_win(other))
+            self.assertIsNone(host.iso_label(Path(folder, "missing.iso")))
+            Path(folder, "text.iso").write_text("no disc")
+            self.assertIsNone(host.iso_label(Path(folder, "text.iso")))
+            target = Path(folder, "out", "virtio-win.iso")
+            target.parent.mkdir()
+            # A half file from an earlier try that a file URL cannot go on from.
+            Path(str(target) + ".part").write_bytes(b"junk" * 100)
+            seen = []
+            host.download(good.as_uri(), target, seen.append, check=host.is_virtio_win)
+            self.assertTrue(host.is_virtio_win(target))
+            self.assertEqual(target.read_bytes(), good.read_bytes())
+            self.assertFalse(Path(str(target) + ".part").exists())
+            self.assertEqual(seen[-1], 1.0)
+            bad = Path(folder, "out", "bad.iso")
+            with self.assertRaises(OSError):
+                host.download(other.as_uri(), bad, check=host.is_virtio_win)
+            self.assertFalse(bad.exists() or Path(str(bad) + ".part").exists())
+            with self.assertRaises(InterruptedError):
+                host.download(good.as_uri(), Path(folder, "out", "stop.iso"), cancelled=lambda: True)
+            self.assertFalse(Path(folder, "out", "stop.iso").exists())
+
+    def test_drive_for(self):
+        root = machine(iso="/i/installer.iso")
+        self.assertIsNone(mx.drive_for(root, "/d/virtio-win.iso"))
+        self.assertEqual(mx.cdrom_bus(root), "sata")
+        target = mx.add_disk(root, None, "raw", mx.cdrom_bus(root), device="cdrom")
+        self.assertEqual(mx.drive_for(root, "/d/virtio-win.iso"), target)
+        mx.set_media(root, target, "/d/virtio-win.iso")
+        self.assertEqual(mx.drive_for(root, "/d/virtio-win.iso"), target)
+        self.assertEqual(mx.cdrom_bus(machine(machine="pc")), "ide")
+        self.assertEqual(mx.cdrom_bus(machine(arch="aarch64", machine="virt", virt_type="qemu")), "scsi")
+
+    def test_new_windows_with_drivers(self):
+        root = machine(os="windows11", isos=["/i/win.iso", "/d/virtio-win.iso"])
+        drives = mx.list_disks(root, "cdrom")
+        self.assertEqual([d["path"] for d in drives], ["/i/win.iso", "/d/virtio-win.iso"])
+        self.assertEqual(mx.list_disks(root)[0]["bus"], "sata")
+
+
 class Capabilities(unittest.TestCase):
     def test_machines(self):
         caps = """<capabilities><guest><arch name='x86_64'><machine>pc-i440fx-11.1</machine>

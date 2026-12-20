@@ -456,7 +456,74 @@ def old_machine(conn):
     return domain
 
 
-# 8. The window on the hidden display -----------------------------------
+# 8. The Windows drivers disc ---------------------------------------------
+
+def serve_drivers_disc():
+    """A small made-up virtio-win disc, offered as a file: URL, so the
+    download code runs without the internet."""
+    folder = WORK / "virtio-src"
+    folder.mkdir(exist_ok=True)
+    (folder / "virtio-win-guest-tools.exe").write_bytes(b"made up for the test")
+    served = WORK / "served-virtio-win.iso"
+    subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-V", "virtio-win-0.1.999", "-J", "-r",
+                    "-o", str(served), str(folder)], check=True, capture_output=True)
+    check(host.is_virtio_win(served), "made-up drivers disc is a virtio-win ISO")
+    os.environ["SONA_VM_VIRTIO_WIN_URL"] = served.as_uri()
+    check(host.virtio_win_url().startswith("file:"), "the test never downloads from the internet")
+    return served
+
+
+def drivers_disc(conn, made, served):
+    # A half file from an earlier try, and a download into the real place.
+    target = host.virtio_win_path()
+    Path(str(target) + ".part").write_bytes(b"half")
+    check(host.drivers_disc() is None, "no drivers disc before the download")
+    host.download(host.virtio_win_url(), target, check=host.is_virtio_win)
+    check(host.drivers_disc() == str(target) and not Path(str(target) + ".part").exists(),
+          "drivers disc downloaded, the half file replaced")
+    disc = host.drivers_disc()
+    # Powered off, installer in the only drive: a second drive is added.
+    domain = made["pc"]
+    before = mx.list_disks(machines.inactive_xml(domain), "cdrom")
+    first = machines.insert_disc(conn, domain, disc)
+    after = mx.list_disks(machines.inactive_xml(domain), "cdrom")
+    check(len(after) == len(before) + (0 if any(not d["path"] for d in before) else 1)
+          and any(d["path"] == disc for d in after), f"drivers disc put into drive {first} while powered off")
+    # The installer in the only drive: a second drive is added.
+    win = made["win11"]
+    before = mx.list_disks(machines.inactive_xml(win), "cdrom")
+    check(len(before) == 1 and before[0]["path"], "the Windows machine has one drive, with the installer")
+    second = machines.insert_disc(conn, win, disc)
+    after = mx.list_disks(machines.inactive_xml(win), "cdrom")
+    check(len(after) == 2 and after[1]["path"] == disc and after[1]["bus"] == "sata",
+          f"a second SATA drive {second} gets the drivers disc")
+    again = machines.insert_disc(conn, domain, disc)
+    check(again == first and len(mx.list_disks(machines.inactive_xml(domain), "cdrom")) == len(after),
+          "inserting it again uses the same drive")
+    boot_only(conn, domain, 1)
+    # Running, every drive full: a USB drive is added at once.
+    linux = made["linux"]
+    machines.start(conn, linux)
+    wait(lambda: machines.state(linux) == "Running")
+    live = [d for d in mx.list_disks(machines.live_xml(linux), "cdrom")]
+    check(all(d["path"] for d in live), "the running machine's drives are all full")
+    target_drive = machines.insert_disc(conn, linux, disc)
+    live = {d["target"]: d for d in mx.list_disks(machines.live_xml(linux), "cdrom")}
+    check(target_drive in live and live[target_drive]["path"] == disc and live[target_drive]["bus"] == "usb",
+          f"drivers disc in a new USB drive {target_drive} while running")
+    saved = {d["target"]: d for d in mx.list_disks(machines.inactive_xml(linux), "cdrom")}
+    check(saved.get(target_drive, {}).get("path") == disc, "and kept in the saved settings for the next start")
+    linux.destroy()
+    machines.start(conn, linux)
+    check(wait(lambda: machines.state(linux) == "Running"), "the machine starts again with the added drive")
+    linux.destroy()
+    # Remove the added drive again, so the window tests below see the old machine.
+    root = machines.inactive_xml(linux)
+    mx.remove_disk(root, target_drive)
+    machines.define(conn, root)
+
+
+# 9. The window on the hidden display -----------------------------------
 
 def gtk_checks(conn, made):
     import gi
@@ -616,12 +683,39 @@ def gtk_checks(conn, made):
     dlg.name.set_text("Made in the window")
     dlg.iso.set_text(str(WORK / "fake.iso"))
     dlg.size.set_value(1)
+    check(not dlg.drivers.get_visible(), "the drivers disc choice is hidden for Linux")
     dlg.os.set_active_id("windows11")
     check(dlg.firmware.get_active_id() == "uefi-secure" and dlg.tpm.get_active(),
           "choosing Windows 11 turns on Secure Boot and TPM")
+    check(dlg.drivers.get_visible() and dlg.drivers.get_active(), "the drivers disc is offered and on for Windows")
+    host.virtio_win_path().unlink()
     press_ok(dlg)
     made_here = dlg.run_dialog()
     check(made_here is not None and made_here.name() == "Made in the window", "new machine made through the window")
+    drives = mx.list_disks(machines.inactive_xml(made_here), "cdrom") if made_here else []
+    check([Path(d["path"]).name for d in drives] == ["fake.iso", "virtio-win.iso"],
+          f"the new Windows machine has the installer and the drivers disc ({[d['path'] for d in drives]})")
+    check(host.drivers_disc() is not None, "the drivers disc was downloaded through the window")
+
+    # Machine, Insert Windows drivers disc: the message says how to install them.
+    seen = {}
+
+    def close_message():
+        for top in Gtk.Window.list_toplevels():
+            if isinstance(top, Gtk.MessageDialog) and top.get_visible():
+                area = top.get_message_area()
+                seen["text"] = " ".join(w.get_text() for w in walk(area, []) if isinstance(w, Gtk.Label))
+                top.response(Gtk.ResponseType.CLOSE)
+                return False
+        return True
+    GLib.timeout_add(300, close_message)
+    window.refresh(made["pc"].UUIDString())
+    pump(0.2)
+    window.drivers_disc()
+    check("virtio-win-guest-tools.exe" in seen.get("text", "") and "Windows+R" in seen.get("text", ""),
+          "after inserting, the message says how to run virtio-win-guest-tools.exe by keyboard")
+    check("virtio-win-guest-tools.exe" in dialogs.GUEST_TOOLS and "Alt+Y" in dialogs.GUEST_TOOLS,
+          "Help, Guest tools says how to install the drivers by keyboard")
     vdi = WORK / "window.vdi"
     qemu_img("create", "-q", "-f", "vdi", str(vdi), "1G")
     dlg = dialogs.NewMachineDialog(window, conn, machines.import_plan(vdi))
@@ -828,6 +922,8 @@ def main():
     clone_and_delete(conn, made["uefi"])
     import_export(conn)
     made["old"] = old_machine(conn)
+    served = serve_drivers_disc()
+    drivers_disc(conn, made, served)
     gtk_checks(conn, made)
     for domain in conn.listAllDomains():
         if domain.isActive():

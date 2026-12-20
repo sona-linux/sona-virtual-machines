@@ -365,8 +365,19 @@ def snapshots(domain):
         info = mx.parse_snapshot(snap.getXMLDesc(0))
         info["current"] = bool(snap.isCurrent(0))
         result.append(info)
+    # Oldest first. Two snapshots taken in the same second are put in the
+    # order of their family: a parent before its children.
     result.sort(key=lambda item: item["created"])
-    return result
+    ordered, placed = [], set()
+    while result:
+        for item in result:
+            if not item["parent"] or item["parent"] in placed or \
+                    item["parent"] not in {other["name"] for other in result}:
+                ordered.append(item)
+                placed.add(item["name"])
+                result.remove(item)
+                break
+    return ordered
 
 
 def take_snapshot(domain, name, description=""):
@@ -392,6 +403,46 @@ def revert_snapshot(domain, name):
 
 def delete_snapshot(domain, name):
     domain.snapshotLookupByName(name, 0).delete(0)
+
+
+# Discs -----------------------------------------------------------------
+
+def insert_disc(conn, domain, path, root=None):
+    """Put the disc PATH into a CD or DVD drive: the one that holds it
+    already, else an empty one, else a new drive. While the machine
+    runs this happens at once too; a new drive is then a USB drive,
+    because SATA and IDE drives cannot be added to a running machine.
+    With ROOT (the settings window's copy) the saved settings are left
+    to the caller; without it they are saved here. Returns the drive."""
+    own = root is None
+    root = inactive_xml(domain) if own else root
+    if domain.isActive():
+        live = live_xml(domain)
+        target = mx.drive_for(live, path)
+        if target:
+            node = mx.set_media(live, target, path)
+            domain.updateDeviceFlags(mx.device_xml(node), libvirt.VIR_DOMAIN_AFFECT_LIVE)
+        else:
+            target = mx.add_disk(live, path, "raw", "usb", device="cdrom")
+            domain.attachDeviceFlags(mx.device_xml(mx.find_disk(live, target)), libvirt.VIR_DOMAIN_AFFECT_LIVE)
+        # The saved settings get the same drive, so it is there next time.
+        if target in [d["target"] for d in mx.list_disks(root, "cdrom")]:
+            mx.set_media(root, target, path)
+        else:
+            node = mx.copy(mx.find_disk(live, target))
+            mx.drop(node, "address")
+            mx.drop(node, "alias")
+            mx.devices(root).append(node)
+            mx.ensure_controllers(root)
+    else:
+        target = mx.drive_for(root, path)
+        if target is None:
+            target = mx.add_disk(root, path, "raw", mx.cdrom_bus(root), device="cdrom")
+        else:
+            mx.set_media(root, target, path)
+    if own:
+        define(conn, root)
+    return target
 
 
 # Information -----------------------------------------------------------

@@ -180,6 +180,7 @@ class Window(Gtk.ApplicationWindow):
         self.menu_item(m, "_Clone", self.clone, None, 0, "clone")
         self.menu_item(m, "_Rename", self.rename, Gdk.KEY_F2, 0, "rename")
         self.menu_item(m, "E_xport disk", self.export, None, 0, "export")
+        self.menu_item(m, "_Insert Windows drivers disc", self.drivers_disc, None, 0, "drivers")
         auto = Gtk.CheckMenuItem.new_with_mnemonic("Start automatically _when the service starts")
         self.autostart_handler = auto.connect("toggled", lambda *_: self.toggle_autostart())
         m.append(auto)
@@ -271,7 +272,7 @@ class Window(Gtk.ApplicationWindow):
                  "shutdown": state == "Running", "reboot": state == "Running",
                  "reset": state in ("Running", "Paused"), "destroy": state in ACTIVE,
                  "save": state in ("Running", "Paused"), "discard": state == "Saved",
-                 "keys": state == "Running", "settings": have, "info": have,
+                 "keys": state == "Running", "settings": have, "info": have, "drivers": have,
                  "clone": state in ("Powered off", "Crashed"), "rename": state in ("Powered off", "Saved", "Crashed"),
                  "export": state in ("Powered off", "Saved", "Crashed"), "autostart": have,
                  "delete": state in ("Powered off", "Saved", "Crashed"), "snap": have, "snaps": have}
@@ -399,6 +400,13 @@ class Window(Gtk.ApplicationWindow):
         if domain and dialogs.rename(self, domain):
             self.refresh(domain.UUIDString())
             announce(self, f"Renamed to {domain.name()}")
+
+    def drivers_disc(self):
+        domain = self.selected()
+        if domain:
+            dialogs.insert_drivers_disc(self, self.conn, domain)
+            self.refresh(domain.UUIDString())
+            self.tree.grab_focus()
 
     def export(self):
         domain = self.selected()

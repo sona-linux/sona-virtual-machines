@@ -335,6 +335,84 @@ def make_nvram(template, target):
                    check=True, capture_output=True, text=True)
 
 
+# The Windows drivers disc ---------------------------------------------
+
+VIRTIO_WIN_URL = ("https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/"
+                  "stable-virtio/virtio-win.iso")
+
+
+def virtio_win_url():
+    return os.environ.get("SONA_VM_VIRTIO_WIN_URL") or VIRTIO_WIN_URL
+
+
+def virtio_win_path():
+    return data_dir() / "virtio-win.iso"
+
+
+def iso_label(path):
+    """The volume name of an ISO 9660 disc, or None if PATH is not one."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(16 * 2048)
+            block = handle.read(2048)
+    except OSError:
+        return None
+    if len(block) < 72 or block[1:6] != b"CD001":
+        return None
+    return block[40:72].decode("ascii", "replace").strip()
+
+
+def is_virtio_win(path):
+    label = iso_label(path)
+    return label is not None and label.lower().startswith("virtio-win")
+
+
+def drivers_disc():
+    """The downloaded Windows drivers disc, or None."""
+    path = virtio_win_path()
+    return str(path) if path.is_file() and is_virtio_win(path) else None
+
+
+def download(url, target, progress=None, cancelled=None, check=None):
+    """Download URL to TARGET through TARGET.part, going on from a part
+    left by an earlier try when the server allows it. Only a whole file
+    that passes CHECK(path) gets the real name; a file that fails is
+    deleted. Never leaves a half file under the real name."""
+    import urllib.request
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(target.name + ".part")
+    have = part.stat().st_size if part.exists() else 0
+    request = urllib.request.Request(url, headers={"User-Agent": "sona-virtual-machines"})
+    if have and url.startswith(("http://", "https://")):
+        request.add_header("Range", f"bytes={have}-")
+    with urllib.request.urlopen(request, timeout=60) as response:
+        status = getattr(response, "status", None)
+        if have and status != 206:
+            have = 0
+        length = response.headers.get("Content-Length")
+        total = int(length) + have if length and length.isdigit() else None
+        done = have
+        with open(part, "ab" if have else "wb") as out:
+            while True:
+                if cancelled and cancelled():
+                    raise InterruptedError("Stopped. The part already downloaded is kept for the next try.")
+                chunk = response.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(done / total if total else None)
+    if total and done < total:
+        raise OSError("The download stopped before the end. Try again; it goes on where it stopped.")
+    if check and not check(part):
+        part.unlink(missing_ok=True)
+        raise OSError("The downloaded file is not the expected disc, so it was deleted.")
+    os.replace(part, target)
+    return str(target)
+
+
 # Host devices ----------------------------------------------------------
 
 def _read(path):
