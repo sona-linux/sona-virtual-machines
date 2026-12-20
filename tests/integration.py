@@ -331,6 +331,39 @@ def moved_paths(conn, domain):
     lost.undefineFlags(libvirt.VIR_DOMAIN_UNDEFINE_NVRAM)
 
 
+def old_uefi_machine(conn):
+    """A UEFI machine made by Sona before it wrote its own firmware
+    description: its variables have no template. With a system libvirt
+    on the computer, libvirt fills in the raw one and refuses to start
+    it; Sona puts its own qcow2 template in at start."""
+    domain = machines.create_machine(conn, {"name": "Older UEFI", "firmware": "uefi", "memory": 256, "vcpus": 1,
+                                            "size": 1})
+    root = machines.inactive_xml(domain)
+    nv = root.find("os/nvram")
+    for key in ("template", "templateFormat"):
+        nv.attrib.pop(key, None)
+    domain = conn.defineXML(mx.to_string(root))
+    try:
+        machines.start(conn, domain)
+        check(wait(lambda: machines.state(domain) == "Running"), "an older Sona UEFI machine starts")
+        nv = machines.inactive_xml(domain).find("os/nvram")
+        check(nv.get("templateFormat") == "qcow2" and nv.get("template", "").startswith(str(host.data_dir())),
+              "and now has Sona's own qcow2 template")
+        machines.take_snapshot(domain, "after repair")
+        check(True, "and can take a live snapshot")
+    except (libvirt.libvirtError, ValueError) as exc:
+        check(False, f"an older Sona UEFI machine starts: {exc}")
+    finally:
+        if domain.isActive():
+            domain.destroy()
+    descriptors = list(host.firmware_config_dir().glob("10-sona-*.json"))
+    check(descriptors and all(json.loads(p.read_text())["mapping"]["nvram-template"]["format"] == "qcow2"
+                              for p in descriptors), f"Sona's firmware descriptions are written ({len(descriptors)})")
+    check(host.choose_firmware(host.read_firmware(host.firmware_dirs()), "x86_64", "q35", False)["vars"]
+          .endswith(".fd"), "Sona's own descriptions are not taken for raw templates")
+    machines.delete_machine(conn, domain, True)
+
+
 def firmware_change(conn, domain):
     root = machines.inactive_xml(domain)
     changed = machines.apply_firmware(root, "uefi", running=False)
@@ -667,7 +700,276 @@ def unattended_install(conn):
     machines.delete_machine(conn, domain, True)
 
 
-# 11. The window on the hidden display ----------------------------------
+# 11. vmctl's machines in the system libvirt ---------------------------------
+#
+# A real system libvirt cannot run here. A second private libvirtd (the
+# one-piece daemon, like the system service) with its own folders and
+# socket stands in for qemu:///system, and holds a made-up machine in the
+# style vmctl makes them.
+
+SYSTEM = {}
+
+
+def system_setup(conn):
+    sysbase = BASE / "sys"
+    sock = sysbase / "run" / "libvirt" / "libvirt-sock"
+    uri = f"qemu+unix:///session?socket={sock}"
+    store = WORK / "vmctl-store"
+    machines.VMCTL_STORE = str(store)
+    machines.SYSTEM_POOL_DIR = str(WORK / "system-pool")
+    # Not running yet: the plain reason.
+    machines.SYSTEM_URI = uri
+    none, reason = machines.open_system()
+    check(none is None and "not running" in reason and "Sona Manager" in reason,
+          f"a system libvirt that is not running is explained ({reason})")
+    # No permission: the libvirtd group.
+    denied = BASE / "denied"
+    denied.mkdir()
+    machines.SYSTEM_URI = f"qemu+unix:///session?socket={denied}/libvirt-sock"
+    denied.chmod(0)
+    try:
+        none, reason = machines.open_system()
+    finally:
+        denied.chmod(0o700)
+    check(none is None and "libvirtd group" in reason and "usermod" in reason,
+          f"a system libvirt this account may not use is explained ({reason})")
+    machines.SYSTEM_URI = "none"
+    check(machines.open_system()[0] is None, "the system libvirt can be turned off")
+    machines.SYSTEM_URI = uri
+    # The stand-in daemon.
+    for sub in ("run", "home", "config", "data", "cache"):
+        (sysbase / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(sysbase / "run"), HOME=str(sysbase / "home"),
+               XDG_CONFIG_HOME=str(sysbase / "config"), XDG_DATA_HOME=str(sysbase / "data"),
+               XDG_CACHE_HOME=str(sysbase / "cache"))
+    daemon = subprocess.Popen([shutil.which("libvirtd")], env=env, stdout=subprocess.DEVNULL,
+                              stderr=open(BASE / "system-libvirtd.log", "w"))
+    SYSTEM["daemon"] = daemon
+    check(wait(lambda: sock.exists(), 20), "the stand-in system libvirt started")
+    environ = Path(f"/proc/{daemon.pid}/environ").read_bytes().split(b"\0")
+    if f"XDG_RUNTIME_DIR={sysbase}/run".encode() not in environ:
+        stop("the stand-in system libvirt is not private")
+    system, reason = machines.open_system()
+    check(system is not None and reason is None, "the stand-in system libvirt opens")
+    check(not system.listAllDomains(), "and it has no machines yet")
+    SYSTEM["conn"] = system
+    SYSTEM["uri"] = uri
+    # A machine the way vmctl makes them: disk in vmctl's store, SPICE on a
+    # port with a password, serial console, no Sona mark.
+    (store / "disks").mkdir(parents=True)
+    disk = store / "disks" / "Windows 11.qcow2"
+    qemu_img("create", "-q", "-f", "qcow2", str(disk), "1G")
+    vmctl_xml = f"""<domain type='kvm'><name>Windows 11</name><memory unit='MiB'>256</memory><vcpu>1</vcpu>
+      <os><type arch='x86_64' machine='q35'>hvm</type></os><features><acpi/><apic/></features>
+      <cpu mode='host-passthrough'/><devices>
+      <disk type='file' device='disk'><driver name='qemu' type='qcow2'/><source file='{disk}'/>
+        <target dev='vda' bus='virtio'/></disk>
+      <disk type='file' device='cdrom'><driver name='qemu' type='raw'/><source file='{WORK / "fake.iso"}'/>
+        <target dev='sda' bus='sata'/><readonly/></disk>
+      <interface type='user'><model type='virtio'/></interface>
+      <graphics type='spice' autoport='yes' passwd='made-up'><listen type='address' address='127.0.0.1'/></graphics>
+      <video><model type='qxl'/></video><serial type='pty'/><console type='pty'/>
+      <channel type='spicevmc'><target type='virtio' name='com.redhat.spice.0'/></channel>
+      </devices></domain>"""
+    vm = system.defineXML(vmctl_xml)
+    other = system.defineXML(vmctl_xml.replace("Windows 11", "Somebody else").replace(
+        str(store), str(WORK / "elsewhere")))
+    sona = mx.new_machine({"name": "Sona on system", "emulator": host.find_emulator("x86_64"), "memory": 256,
+                           "vcpus": 1, "disk": None, "iso": None})
+    sona_vm = system.defineXML(mx.to_string(sona))
+    shown = sorted((d.name(), kind) for d, kind in machines.system_machines(system))
+    check(shown == [("Sona on system", "sona"), ("Windows 11", "vmctl")],
+          f"only vmctl's machines and Sona's own are shown from the system libvirt ({shown})")
+    check(machines.kind_of(vm) == "vmctl" and machines.kind_of(sona_vm) == "system"
+          and machines.kind_of(made_session(conn)) == "session", "each machine knows where it lives")
+    other.undefine()
+    emulator = machines.inactive_xml(vm).findtext("devices/emulator")
+    machines.start(vm.connect(), vm)
+    check(wait(lambda: machines.state(vm) == "Running"), "a vmctl machine starts")
+    check(machines.inactive_xml(vm).findtext("devices/emulator") == emulator,
+          "starting it does not point it at Sona's own QEMU links")
+    for what, call in (("delete", lambda: machines.delete_machine(system, vm, True)),
+                       ("rename", lambda: machines.rename(vm, "New name")),
+                       ("clone", lambda: machines.plan_clone(system, vm, "Copy"))):
+        try:
+            call()
+            check(False, f"{what} of a vmctl machine is refused")
+        except ValueError as exc:
+            check("vmctl" in str(exc), f"{what} of a vmctl machine is refused, pointing to vmctl")
+    check(disk.exists() and vm.name() == "Windows 11", "the vmctl machine and its disk are untouched")
+    vm.suspend()
+    check(wait(lambda: machines.state(vm) == "Paused"), "a vmctl machine pauses")
+    vm.resume()
+    check(wait(lambda: machines.state(vm) == "Running"), "and resumes")
+    machines.send_keys(vm, ["ctrl", "alt", "delete"])
+    check(any(line.startswith("Processor time") for line in machines.information(system, vm)),
+          "information of a vmctl machine")
+    snaps = machines.snapshots(vm)
+    check(snaps == [], "its snapshots can be listed")
+    # The drivers disc goes through libvirt into a pool QEMU can read.
+    disc = host.drivers_disc()
+    copy = machines.system_disc(system, disc)
+    check(copy.startswith(machines.SYSTEM_POOL_DIR) and host.is_virtio_win(copy),
+          f"the drivers disc is copied into Sona's pool of the system libvirt ({copy})")
+    check(machines.system_disc(system, disc) == copy, "a second time the copy is used again")
+    drive = machines.insert_disc(system, vm, copy)
+    live = {d["target"]: d["path"] for d in mx.list_disks(machines.live_xml(vm), "cdrom")}
+    check(live.get(drive) == copy, f"and put into drive {drive} of the running vmctl machine")
+    SYSTEM["vm"] = vm
+    SYSTEM["sona"] = sona_vm
+
+
+def made_session(conn):
+    return conn.lookupByName("Linux test")
+
+
+def system_gui(Gtk, GLib, window, pump, nameless, walk):
+    system = SYSTEM.get("conn")
+    if system is None:
+        return
+    vm = SYSTEM["vm"]
+    # The status line when the system libvirt cannot be opened.
+    window.system_opened(None, "the system libvirt service is not running. Turn on vmctl in Sona Manager.")
+    pump(0.2)
+    text = window.system_status.get_text()
+    check(window.system_status.get_visible() and text.startswith("vmctl's machines can't be shown:")
+          and window.system_status.get_can_focus(), f"the status line says why ({text})")
+    # Opened: the machines join the list.
+    window.system_opened(machines.open_system()[0], None)
+    pump(0.3)
+    labels = [row[0] for row in window.rows]
+    check("Windows 11 (vmctl)" in labels and "Sona on system (system)" in labels
+          and not any("Somebody else" in label for label in labels),
+          f"vmctl's machine is in the list, marked ({labels})")
+    check(not window.system_status.get_visible(), "the status line is gone once it opens")
+    window.refresh(vm.UUIDString())
+    pump(0.2)
+    check(window.selected() is not None and window.selected().name() == "Windows 11", "the vmctl machine can be chosen")
+    check(window.selected_state() == "Running", "its state is shown")
+    # Its screen, over SPICE through libvirt, and the capture key.
+    window.open_guest()
+    check(pump(20, lambda: window.display is not None), "the vmctl machine's screen opens (SPICE through libvirt)")
+    capture_and_release(Gtk, window, pump, "vmctl SPICE")
+    window.leave_guest()
+    pump(0.5)
+    # Its text console, through the system libvirt's address.
+    window.refresh(vm.UUIDString())
+    pump(0.2)
+    window.open_console()
+
+    def console_text():
+        if window.terminal is None:
+            return ""
+        try:
+            return window.terminal.get_text_format(1) or ""
+        except (AttributeError, TypeError):
+            result = window.terminal.get_text(None, None)
+            return result[0] if isinstance(result, tuple) else (result or "")
+    check(pump(20, lambda: "Connected to domain" in console_text()), "the vmctl machine's text console connects")
+    window.leave_console()
+    pump(0.3)
+    # Refusals from the menu say to use vmctl.
+    seen = []
+
+    def close_message():
+        for top in Gtk.Window.list_toplevels():
+            if isinstance(top, Gtk.MessageDialog) and top.get_visible():
+                seen.append(" ".join(w.get_text() for w in walk(top.get_message_area(), [])
+                                     if isinstance(w, Gtk.Label)))
+                top.response(Gtk.ResponseType.CLOSE)
+                return False
+        return True
+    for action in (window.delete, window.rename, window.clone, window.export):
+        window.refresh(vm.UUIDString())
+        pump(0.1)
+        GLib.timeout_add(300, close_message)
+        action()
+        pump(0.2)
+    check(len(seen) == 4 and all("vmctl" in text for text in seen),
+          f"delete, rename, clone and export of a vmctl machine point to vmctl ({len(seen)})")
+    check(vm.name() == "Windows 11", "the vmctl machine is still there")
+    # Settings: the note, every page, the safe save, and the refusals.
+    from sonavm.settings import SettingsWindow
+    dialog = SettingsWindow(window, vm.connect(), vm)
+    pump(0.3)
+    check(dialog.running_note is not None and "vmctl manages this machine" in dialog.running_note.get_text(),
+          "the settings window says vmctl manages the machine")
+    for index in range(len(dialog.pages)):
+        dialog.categories.select_row(dialog.categories.get_row_at_index(index))
+        pump(0.05)
+        nameless(dialog.pages[index].box, f"vmctl settings page {dialog.pages[index].title}")
+    try:
+        dialog.save()
+        check(True, "the vmctl machine's settings save unchanged")
+    except Exception as exc:
+        check(False, f"the vmctl machine's settings save unchanged: {exc}")
+    dialog.destroy()
+    dialog = SettingsWindow(window, vm.connect(), vm)
+    firmware = dialog.pages[3]
+    dialog.categories.select_row(dialog.categories.get_row_at_index(3))
+    pump(0.05)
+    firmware.firmware.set_active_id("uefi")
+    try:
+        dialog.save()
+        check(False, "changing a vmctl machine's firmware is refused")
+    except ValueError as exc:
+        check("vmctl" in str(exc), "changing a vmctl machine's firmware is refused, pointing to vmctl")
+    dialog.destroy()
+    dialog = SettingsWindow(window, vm.connect(), vm)
+    seen.clear()
+    GLib.timeout_add(300, close_message)
+    dialog.pages[4].add_new()
+    pump(0.2)
+    check(seen and "vmctl" in seen[0], "adding a disk to a vmctl machine points to vmctl")
+    dialog.destroy()
+    # Insert Windows drivers disc from the menu: copied for the system libvirt.
+    seen.clear()
+
+    def close_all():
+        close_message()
+        return len(seen) < 1
+    GLib.timeout_add(500, close_all)
+    window.refresh(vm.UUIDString())
+    pump(0.1)
+    window.drivers_disc()
+    pump(0.3)
+    check(seen and "virtio-win-guest-tools.exe" in seen[-1], "the drivers disc goes into the vmctl machine from the menu")
+    paths = [d["path"] for d in mx.list_disks(machines.live_xml(vm), "cdrom")]
+    check(any(path.startswith(machines.SYSTEM_POOL_DIR) for path in paths),
+          "from the system libvirt's own pool, which its QEMU can read")
+
+
+def system_teardown():
+    system = SYSTEM.get("conn")
+    if system is not None:
+        for domain in system.listAllDomains():
+            if domain.isActive():
+                domain.destroy()
+        system.close()
+    daemon = SYSTEM.get("daemon")
+    if daemon is not None:
+        daemon.terminate()
+        daemon.wait(20)
+        check(daemon.poll() is not None, "the stand-in system libvirt stopped")
+    # Its helpers (virtlogd) run with its private folder; only this test has those.
+    mark = f"XDG_RUNTIME_DIR={BASE / 'sys' / 'run'}".encode()
+    helpers = []
+    for entry in Path("/proc").iterdir():
+        try:
+            if entry.name.isdigit() and mark in (entry / "environ").read_bytes().split(b"\0"):
+                helpers.append(int(entry.name))
+        except OSError:
+            continue
+    for pid in helpers:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    check(wait(lambda: not any(Path(f"/proc/{pid}").exists() for pid in helpers), 10),
+          f"the stand-in's helpers stopped ({len(helpers)})")
+
+
+# 12. The window on the hidden display ----------------------------------
 
 def gtk_checks(conn, made):
     import gi
@@ -951,6 +1253,7 @@ def gtk_checks(conn, made):
         linux.destroy()
     mx.set_display(root, {"graphics": "spice", "video": "virtio"})
     machines.define(conn, root)
+    system_gui(Gtk, GLib, window, pump, nameless, walk)
     window.destroy()
     pump(0.3)
     GLib.idle_add(lambda: None)
@@ -1090,6 +1393,7 @@ def main():
         if key in made:
             boot_only(conn, made[key], 2)
     moved_paths(conn, made["uefi"])
+    old_uefi_machine(conn)
     firmware_change(conn, made["i686"])
     clone_and_delete(conn, made["uefi"])
     import_export(conn)
@@ -1098,7 +1402,11 @@ def main():
     drivers_disc(conn, made, served)
     pipewire_sound(conn)
     unattended_install(conn)
-    gtk_checks(conn, made)
+    system_setup(conn)
+    try:
+        gtk_checks(conn, made)
+    finally:
+        system_teardown()
     for domain in conn.listAllDomains():
         if domain.isActive():
             domain.destroy()

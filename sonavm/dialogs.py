@@ -364,7 +364,17 @@ class InfoDialog(Gtk.Dialog):
 
 # Clone, export, delete -------------------------------------------------
 
+def refuse_vmctl(parent, domain, what):
+    refusal = machines.vmctl_refusal(domain, what)
+    if refusal:
+        message(parent, refusal)
+        return True
+    return False
+
+
 def clone(parent, conn, domain):
+    if refuse_vmctl(parent, domain, "clone"):
+        return None
     name = ask_text(parent, "Clone machine", "Name of the _copy", f"{domain.name()} copy", "_Clone")
     if not name:
         return None
@@ -388,6 +398,8 @@ def clone(parent, conn, domain):
 
 
 def export_disk(parent, domain):
+    if refuse_vmctl(parent, domain, "export"):
+        return
     root = machines.inactive_xml(domain)
     disks = [d for d in mx.list_disks(root) if d["path"]]
     if not disks:
@@ -427,6 +439,8 @@ def export_disk(parent, domain):
 
 
 def delete(parent, conn, domain):
+    if refuse_vmctl(parent, domain, "delete"):
+        return False
     if domain.isActive():
         message(parent, "Shut the machine down or force it off before deleting it.")
         return False
@@ -447,6 +461,8 @@ def delete(parent, conn, domain):
 
 
 def rename(parent, domain):
+    if refuse_vmctl(parent, domain, "rename"):
+        return False
     name = ask_text(parent, "Rename machine", "New _name", domain.name(), "_Rename")
     if name and name != domain.name():
         try:
@@ -530,10 +546,29 @@ def get_drivers_disc(parent):
     return host.drivers_disc()
 
 
+def disc_for(parent, conn, path):
+    """A disc file the machine's QEMU can read. For the system libvirt
+    (vmctl) it is copied through libvirt into a storage pool first."""
+    if machines.is_session(conn):
+        return path
+    result, exc = run_job(parent, "Copying the disc for the system libvirt",
+                          f"Copying {Path(path).name} where the system libvirt's QEMU can read it. This happens "
+                          "once for each disc.",
+                          lambda progress, cancelled: machines.system_disc(conn, path, progress, cancelled))
+    if exc:
+        if not isinstance(exc, InterruptedError):
+            error(parent, f"The disc could not be copied for the system libvirt: {exc}")
+        return None
+    return result
+
+
 def insert_drivers_disc(parent, conn, domain, root=None):
     """Download if needed, put the drivers disc into a drive, and say how
     to install the drivers. ROOT: the settings window's copy."""
     disc = get_drivers_disc(parent)
+    if not disc:
+        return None
+    disc = disc_for(parent, conn, disc)
     if not disc:
         return None
     try:

@@ -167,6 +167,13 @@ class Firmware(unittest.TestCase):
         self.assertIsNone(root.find("os/nvram"))
         self.assertEqual(mx.get_firmware(root)["firmware"], "bios")
 
+    def test_own_qcow2_template(self):
+        root = machine()
+        mx.set_firmware(root, "uefi", dict(LOADER, template="/d/VARS.fd.qcow2"), "/d/v.qcow2")
+        nv = root.find("os/nvram")
+        self.assertEqual((nv.get("template"), nv.get("templateFormat"), nv.get("format"), nv.text),
+                         ("/d/VARS.fd.qcow2", "qcow2", "qcow2", "/d/v.qcow2"))
+
     def test_template_only(self):
         root = machine()
         mx.set_firmware(root, "uefi", LOADER)
@@ -760,6 +767,43 @@ class Unattended(unittest.TestCase):
 def base64_text(value):
     import base64
     return base64.b64decode(value).decode("utf-16-le")
+
+
+VMCTL_XML = """<domain type='kvm'><name>Windows 11</name><uuid>33333333-4444-5555-6666-777777777777</uuid>
+<memory unit='MiB'>4096</memory><vcpu>2</vcpu><os><type arch='x86_64' machine='q35'>hvm</type></os>
+<devices><disk type='file' device='disk'><driver name='qemu' type='qcow2'/>
+<source file='/var/lib/libvirt/images/vmctl/disks/Windows 11.qcow2'/><target dev='vda' bus='virtio'/></disk>
+<interface type='network'><source network='vmctl'/><model type='virtio'/></interface>
+<graphics type='spice' port='5910' passwd='secret'><listen type='address' address='0.0.0.0'/></graphics>
+</devices></domain>"""
+
+
+class Vmctl(unittest.TestCase):
+    def test_detection(self):
+        root = mx.parse(VMCTL_XML)
+        self.assertTrue(mx.is_vmctl(root))
+        self.assertFalse(mx.is_managed(root))
+        # Only the network.
+        only_net = mx.parse(VMCTL_XML.replace("/var/lib/libvirt/images/vmctl/", "/elsewhere/"))
+        self.assertTrue(mx.is_vmctl(only_net))
+        # Neither: some other system machine.
+        other = mx.parse(VMCTL_XML.replace("/var/lib/libvirt/images/vmctl/", "/elsewhere/")
+                         .replace("network='vmctl'", "network='default'"))
+        self.assertFalse(mx.is_vmctl(other))
+        self.assertFalse(mx.is_vmctl(machine()))
+        self.assertTrue(mx.is_vmctl(other, store="/elsewhere"))
+
+    def test_reasons(self):
+        text = host.system_reason("Failed to connect socket to '/var/run/libvirt/libvirt-sock': No such file "
+                                  "or directory")
+        self.assertIn("not running", text)
+        self.assertIn("Sona Manager", text)
+        text = host.system_reason("Failed to connect socket to '/var/run/libvirt/libvirt-sock': Permission denied")
+        self.assertIn("libvirtd group", text)
+        self.assertIn("usermod -aG libvirtd", text)
+        self.assertIn("log out", text)
+        self.assertIn("libvirtd group", host.system_reason("authentication unavailable: no polkit agent"))
+        self.assertEqual(host.system_reason("something else"), "something else")
 
 
 class Capabilities(unittest.TestCase):

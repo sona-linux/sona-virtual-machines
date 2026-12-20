@@ -15,6 +15,13 @@ from . import host
 from . import machinexml as mx
 
 URI = os.environ.get("SONA_VM_URI", "qemu:///session")
+# The system libvirt, where vmctl keeps its machines. "none" turns it off;
+# tests point it at a stand-in.
+SYSTEM_URI = os.environ.get("SONA_VM_SYSTEM_URI", "qemu:///system")
+VMCTL_STORE = os.environ.get("SONA_VM_VMCTL_STORE", "/var/lib/libvirt/images/vmctl")
+VMCTL_NETWORK = "vmctl"
+SYSTEM_POOL = "sona-virtual-machines"
+SYSTEM_POOL_DIR = os.environ.get("SONA_VM_SYSTEM_POOL_DIR", "/var/lib/libvirt/images/sona-virtual-machines")
 
 STATE_NAMES = {libvirt.VIR_DOMAIN_RUNNING: "Running", libvirt.VIR_DOMAIN_SHUTOFF: "Powered off",
                libvirt.VIR_DOMAIN_PAUSED: "Paused", libvirt.VIR_DOMAIN_SHUTDOWN: "Shutting down",
@@ -36,6 +43,124 @@ SEND_KEYS = [("Control+Alt+Delete", ["ctrl", "alt", "delete"]),
 def open_connection():
     libvirt.registerErrorHandler(lambda *_: None, None)
     return libvirt.open(URI)
+
+
+def is_session(conn):
+    try:
+        return conn.getURI() == URI or conn.getURI().startswith("qemu:///session")
+    except libvirt.libvirtError:
+        return False
+
+
+# The system libvirt and vmctl -------------------------------------------
+
+def open_system():
+    """(connection, None), or (None, a plain reason and how to fix it).
+    Never asks for a password itself; polkit may ask through the
+    desktop's own password window."""
+    if SYSTEM_URI in ("", "none"):
+        return None, "turned off (SONA_VM_SYSTEM_URI=none)."
+
+    def refuse(credentials, _):
+        return -1
+    auth = [[libvirt.VIR_CRED_AUTHNAME, libvirt.VIR_CRED_PASSPHRASE], refuse, None]
+    try:
+        return libvirt.openAuth(SYSTEM_URI, auth, 0), None
+    except libvirt.libvirtError as exc:
+        return None, system_reason(str(exc))
+
+
+def system_reason(text):
+    return host.system_reason(text)
+
+
+def is_vmctl(root):
+    return mx.is_vmctl(root, VMCTL_STORE, VMCTL_NETWORK)
+
+
+def system_machines(conn):
+    """[(domain, "vmctl" or "sona")]: vmctl's machines and Sona's own in
+    the system libvirt, none of the others."""
+    result = []
+    for domain in conn.listAllDomains():
+        try:
+            root = inactive_xml(domain)
+        except libvirt.libvirtError:
+            continue
+        if is_vmctl(root):
+            result.append((domain, "vmctl"))
+        elif mx.is_managed(root):
+            result.append((domain, "sona"))
+    return result
+
+
+def kind_of(domain):
+    """"session" for this person's own machines, "vmctl" or "system" for
+    machines in the system libvirt."""
+    try:
+        conn = domain.connect()
+        if is_session(conn):
+            return "session"
+        return "vmctl" if is_vmctl(inactive_xml(domain)) else "system"
+    except libvirt.libvirtError:
+        return "session"
+
+
+def system_disc(conn, path, progress=None, cancelled=None):
+    """QEMU of the system libvirt runs as its own user and cannot read
+    files in a home folder. So a disc for a system machine is copied
+    through libvirt into a storage pool of Sona's (or vmctl's own
+    drivers disc is used). Returns the path QEMU can read."""
+    name = os.path.basename(path)
+    if host.is_virtio_win(path):
+        theirs = os.path.join(VMCTL_STORE, "isos", "virtio-win.iso")
+        if os.access(theirs, os.R_OK) and host.is_virtio_win(theirs):
+            return theirs
+    try:
+        pool = conn.storagePoolLookupByName(SYSTEM_POOL)
+    except libvirt.libvirtError:
+        xml = (f"<pool type='dir'><name>{SYSTEM_POOL}</name><target><path>{SYSTEM_POOL_DIR}</path>"
+               "</target></pool>")
+        pool = conn.storagePoolDefineXML(xml, 0)
+        pool.build(0)
+        pool.setAutostart(1)
+    if not pool.isActive():
+        pool.create(0)
+    size = os.path.getsize(path)
+    try:
+        vol = pool.storageVolLookupByName(name)
+        if vol.info()[1] == size:
+            return vol.path()
+        vol.delete(0)
+    except libvirt.libvirtError:
+        pass
+    vol = pool.createXML(f"<volume><name>{name}</name><capacity unit='bytes'>{size}</capacity>"
+                         "<target><format type='raw'/></target></volume>", 0)
+    stream = conn.newStream(0)
+    vol.upload(stream, 0, size, 0)
+    sent = 0
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                if cancelled and cancelled():
+                    raise InterruptedError("Stopped.")
+                chunk = handle.read(1 << 20)
+                if not chunk:
+                    break
+                while chunk:
+                    done = stream.send(chunk)
+                    chunk = chunk[done:]
+                    sent += done
+                if progress:
+                    progress(sent / size if size else None)
+        stream.finish()
+    except BaseException:
+        try:
+            stream.abort()
+        finally:
+            vol.delete(0)
+        raise
+    return vol.path()
 
 
 def inactive_xml(domain):
@@ -88,7 +213,32 @@ def firmware_for(arch, machine, firmware):
     if loader is None:
         what = "UEFI with Secure Boot" if firmware == "uefi-secure" else "UEFI"
         raise ValueError(f"No {what} firmware was found for {arch} with the {machine} machine type.")
+    loader["template"] = host.firmware_descriptor(loader)
     return loader
+
+
+def ensure_firmware(root):
+    """A Sona UEFI machine keeps its variables in qcow2. Make sure libvirt
+    finds Sona's own description of the firmware and a qcow2 template
+    (see host.firmware_descriptor). Returns True if ROOT changed."""
+    nvram = root.find("os/nvram")
+    loader_node = root.find("os/loader")
+    if nvram is None or loader_node is None or nvram.get("format") != "qcow2":
+        return False
+    proc = mx.get_processor(root)
+    loader = host.find_loader(proc["arch"], proc["machine"], mx.get_firmware(root)["firmware"])
+    if loader is None:
+        return False
+    template = host.firmware_descriptor(loader)
+    wanted = {"template": template, "templateFormat": "qcow2"}
+    changed = loader_node.text != loader["code"] or any(nvram.get(k) != v for k, v in wanted.items())
+    loader_node.text = loader["code"]
+    for key, value in wanted.items():
+        nvram.set(key, value)
+    if mx.mark_get(root, "nvram-template") != loader["vars"]:
+        mx.mark(root, nvram_template=loader["vars"])
+        changed = True
+    return changed
 
 
 def needs_uefi(arch):
@@ -204,7 +354,8 @@ def stale(path):
 
 def refresh_paths(conn, domain):
     root = inactive_xml(domain)
-    if mx.refresh_paths(root, host.find_emulator, host.find_loader, stale):
+    changed = mx.refresh_paths(root, host.find_emulator, host.find_loader, stale)
+    if ensure_firmware(root) or changed:
         domain = define(conn, root)
     return domain
 
@@ -241,6 +392,7 @@ def keep_paths_alive(conn):
         if root.tag != "domain" or not mx.is_managed(root) or root.findtext("uuid") in known:
             continue
         mx.refresh_paths(root, host.find_emulator, host.find_loader, stale)
+        ensure_firmware(root)
         try:
             define(conn, root)
             back.append(root.findtext("name"))
@@ -255,8 +407,12 @@ def start(conn, domain, paused=False):
     changed in the settings."""
     if domain.isActive():
         return domain
-    domain = refresh_paths(conn, domain)
     root = inactive_xml(domain)
+    # Only Sona's own machines in this person's session get Sona's links;
+    # system QEMU cannot read a home folder.
+    if mx.is_managed(root) and is_session(conn):
+        domain = refresh_paths(conn, domain)
+        root = inactive_xml(domain)
     flags = libvirt.VIR_DOMAIN_START_PAUSED if paused else 0
     if mx.mark_get(root, "reset-nvram") == "yes":
         reset_nvram(conn, domain, root)
@@ -322,8 +478,22 @@ def used_elsewhere(conn, domain, path):
     return False
 
 
+def vmctl_refusal(domain, what):
+    """A plain refusal for things vmctl must do itself, or None."""
+    if kind_of(domain) != "vmctl":
+        return None
+    name = domain.name()
+    commands = {"delete": f"sudo vmctl delete {name}", "rename": "vmctl, which knows the machine by its name",
+                "clone": "vmctl", "export": f"vmctl (its disks are in {VMCTL_STORE}, readable only by root)"}
+    return (f"vmctl manages {name}, so {what} it with {commands.get(what, 'vmctl')}. "
+            "Sona Virtual Machines can start it, show it and change its other settings.")
+
+
 def delete_machine(conn, domain, delete_disks):
     """Returns the files that were kept because another machine uses them."""
+    refusal = vmctl_refusal(domain, "delete")
+    if refusal:
+        raise ValueError(refusal)
     if domain.isActive():
         raise ValueError("Shut the machine down or force it off before deleting it.")
     root = inactive_xml(domain)
@@ -348,6 +518,9 @@ def delete_machine(conn, domain, delete_disks):
 
 
 def plan_clone(conn, domain, name):
+    refusal = vmctl_refusal(domain, "clone")
+    if refusal:
+        raise ValueError(refusal)
     if domain.isActive():
         raise ValueError("Shut the machine down before cloning it.")
     name = mx.valid_name(name)
@@ -413,6 +586,9 @@ def remove_copies(plan):
 
 
 def rename(domain, name):
+    refusal = vmctl_refusal(domain, "rename")
+    if refusal:
+        raise ValueError(refusal)
     if domain.isActive():
         raise ValueError("Shut the machine down before renaming it.")
     domain.rename(mx.valid_name(name), 0)

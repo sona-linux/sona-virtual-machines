@@ -64,7 +64,7 @@ xvfb=$!
 ours() {
   # The session bus belongs to dbus-run-session, which stops it itself.
   [ "$(awk '{print $4}' "/proc/$1/stat" 2>/dev/null)" = "$PPID" ] && return 1
-  { tr '\0' '\n' < "/proc/$1/environ" | grep -qx "XDG_RUNTIME_DIR=$base/run"; } 2>/dev/null && return 0
+  { tr '\0' '\n' < "/proc/$1/environ" | grep -q "^XDG_RUNTIME_DIR=$base/"; } 2>/dev/null && return 0
   { tr '\0' '\n' < "/proc/$1/cmdline" | grep -q "$base/"; } 2>/dev/null && return 0
   return 1
 }

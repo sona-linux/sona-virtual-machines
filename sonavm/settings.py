@@ -41,6 +41,16 @@ class Page:
     def store(self):
         pass
 
+    def blocked(self, what):
+        """Machines in the system libvirt: their QEMU cannot read files in a
+        home folder, and vmctl keeps their disks and shares itself."""
+        try:
+            self.win.refuse(what)
+        except ValueError as exc:
+            message(self.win, str(exc))
+            return True
+        return False
+
     def add(self, widget, expand=False):
         self.box.pack_start(widget, expand, expand, 0)
         return widget
@@ -93,6 +103,8 @@ class GeneralPage(Page):
 
     def store(self):
         new = mx.valid_name(self.name.get_text())
+        if new != self.win.domain.name():
+            self.win.refuse("name")
         if new != self.win.domain.name() and self.win.running:
             raise ValueError("Shut the machine down to rename it.")
         self.win.new_name = new
@@ -187,6 +199,7 @@ class ProcessorPage(Page):
         machine = self.machine.get_active_id()
         old = mx.get_processor(self.root)
         if (arch, machine) != (old["arch"], old["machine"]):
+            self.win.refuse("architecture and machine type")
             emulator = host.find_emulator(arch)
             if not emulator:
                 raise ValueError(f"QEMU for {arch} is not installed.")
@@ -320,6 +333,8 @@ class FirmwarePage(Page):
             raise ValueError("Secure Boot needs a 64-bit PC with the Q35 machine type.")
         if choice == "bios" and machines.needs_uefi(proc["arch"]):
             raise ValueError(f"{proc['arch']} machines need UEFI.")
+        if choice != self.win.start_firmware:
+            self.win.refuse("firmware")
         self.win.firmware = choice
         mx.set_tpm(self.root, self.tpm.get_active())
         mx.set_boot_menu(self.root, self.menu.get_active())
@@ -396,6 +411,8 @@ class DisksPage(Page):
         return disks[0]["bus"] if disks else "virtio"
 
     def add_new(self):
+        if self.blocked("disks"):
+            return
         dialog = Gtk.Dialog(title="Add new disk", transient_for=self.win, modal=True)
         dialog.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Add", Gtk.ResponseType.OK)
         dialog.set_default_response(Gtk.ResponseType.OK)
@@ -424,6 +441,8 @@ class DisksPage(Page):
             dialog.destroy()
 
     def add_existing(self):
+        if self.blocked("disks"):
+            return
         path = choose_file(self.win, "Choose a disk image", patterns=DISK_PATTERNS, folder=host.downloads_dir())
         if not path:
             return
@@ -455,6 +474,8 @@ class DisksPage(Page):
         announce(self.box, f"Disk {target} added")
 
     def remove(self):
+        if self.blocked("disks"):
+            return
         target = self.target()
         if not target:
             return
@@ -568,6 +589,11 @@ class CdromPage(DisksPage):
         target = self.target()
         if not target:
             return
+        if path and self.win.system:
+            from . import dialogs
+            path = dialogs.disc_for(self.win, self.win.conn, path)
+            if not path:
+                return
         mx.set_media(self.root, target, path)
         if self.win.domain.isActive():
             try:
@@ -826,6 +852,9 @@ class SoundPage(Page):
         output = self.output.get_active_id()
         # A machine keeps where its sound goes unless that was changed here.
         if output != self.loaded["output"]:
+            if output == "local" and self.win.system:
+                raise ValueError("A machine in the system libvirt runs as another user, so its sound cannot go "
+                                 "straight to your own sound. Keep it through the screen window.")
             backend, runtime = self.local or ("pipewire", None)
             values.update(output=output, backend=backend,
                           runtime_dir=runtime or os.environ.get("XDG_RUNTIME_DIR"))
@@ -918,6 +947,8 @@ class SharesPage(Page):
         select_index(self.tree, select)
 
     def add_share(self):
+        if self.blocked("shared folders"):
+            return
         dialog = Gtk.Dialog(title="Add shared folder", transient_for=self.win, modal=True)
         dialog.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Add", Gtk.ResponseType.OK)
         dialog.set_default_response(Gtk.ResponseType.OK)
@@ -958,6 +989,8 @@ class SharesPage(Page):
         dialog.destroy()
 
     def remove(self):
+        if self.blocked("shared folders"):
+            return
         index = selected_index(self.tree)
         if index is not None and confirm(self.win, f"Stop sharing {self.rows[index][0]}?", "_Remove",
                                          "The folder itself is not changed."):
@@ -1045,6 +1078,10 @@ class SettingsWindow(Gtk.Dialog):
         self.conn = conn
         self.domain = domain
         self.running = domain.isActive()
+        # "session": this person's own; "vmctl" or "system": in the system
+        # libvirt, whose QEMU cannot read a home folder.
+        self.kind = machines.kind_of(domain)
+        self.system = self.kind != "session"
         self.root = machines.inactive_xml(domain)
         mx.normalize_boot(self.root)
         self.new_name = domain.name()
@@ -1070,10 +1107,18 @@ class SettingsWindow(Gtk.Dialog):
         self.add_accel_group(keys)
         area = self.get_content_area()
         self.running_note = None
+        texts = []
+        if self.kind == "vmctl":
+            texts.append("vmctl manages this machine. Its name, firmware, architecture, disks and shared folders "
+                         "are changed with vmctl; here you can change the rest.")
+        elif self.system:
+            texts.append("This machine is in the system libvirt. Its name, firmware, architecture, disks and "
+                         "shared folders are not changed here.")
         if self.running:
-            self.running_note = note("The machine is running. Changes you save take effect after it is shut "
-                                     "down and started again. CD and DVD discs and growing a disk work at once.",
-                                     focusable=True)
+            texts.append("The machine is running. Changes you save take effect after it is shut down and started "
+                         "again. CD and DVD discs and growing a disk work at once.")
+        if texts:
+            self.running_note = note(" ".join(texts), focusable=True)
             area.add(self.running_note)
         paned = Gtk.Paned()
         area.pack_start(paned, True, True, 0)
@@ -1221,6 +1266,13 @@ class SettingsWindow(Gtk.Dialog):
         page = self.pages[index]
         page.load()
         self.stack.set_visible_child_name(type(page).__name__)
+
+    def refuse(self, what):
+        """For machines in the system libvirt: a plain error, else None."""
+        if not self.system:
+            return
+        who = "vmctl" if self.kind == "vmctl" else "the system libvirt's own tools"
+        raise ValueError(f"The {what} of {self.domain.name()} is changed with {who}, not here.")
 
     def save(self):
         self.pages[self.current].store()

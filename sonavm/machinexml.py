@@ -108,6 +108,18 @@ def valid_name(name):
     return name
 
 
+# vmctl's machines ------------------------------------------------------
+
+def is_vmctl(root, store="/var/lib/libvirt/images/vmctl", network="vmctl"):
+    """vmctl puts no mark in a machine. Its machines are known by their
+    disks in vmctl's store, or by vmctl's own network."""
+    store = store.rstrip("/") + "/"
+    for disk in list_disks(root) + list_disks(root, "cdrom"):
+        if disk["path"].startswith(store):
+            return True
+    return any(i["type"] == "network" and i["source"] == network for i in list_interfaces(root))
+
+
 # The Sona marker -------------------------------------------------------
 
 def marker(root):
@@ -350,6 +362,10 @@ def set_firmware(root, firmware, loader=None, nvram=None):
     os_node.insert(list(os_node).index(os_node.find("type")) + 1 if os_node.find("type") is not None else 0, node)
     if nvram:
         nv = ET.SubElement(os_node, "nvram", format="qcow2")
+        if loader.get("template"):
+            # Sona's own qcow2 template: libvirt then has nothing to convert.
+            nv.set("template", loader["template"])
+            nv.set("templateFormat", "qcow2")
         nv.text = nvram
     elif loader.get("vars"):
         ET.SubElement(os_node, "nvram", template=loader["vars"])

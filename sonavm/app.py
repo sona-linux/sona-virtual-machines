@@ -46,6 +46,9 @@ class Window(Gtk.ApplicationWindow):
     def __init__(self, app, conn):
         super().__init__(application=app, title=APP)
         self.conn = conn
+        # The system libvirt (vmctl's machines), opened in the background.
+        self.system = None
+        self.system_reason = None
         self.session = self.display = self.audio = self.vnc = None
         self.terminal = self.console_pid = None
         self.fullscreen_on = False
@@ -66,7 +69,8 @@ class Window(Gtk.ApplicationWindow):
         inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         inner.set_border_width(12)
         self.library.pack_start(inner, True, True, 0)
-        self.rows = Gtk.ListStore(str, str, str)
+        # Shown name, status, UUID, and which libvirt: session or system.
+        self.rows = Gtk.ListStore(str, str, str, str)
         self.tree = Gtk.TreeView(model=self.rows)
         name(self.tree, "Virtual machines")
         for index, title in enumerate(("Machine", "Status")):
@@ -85,6 +89,8 @@ class Window(Gtk.ApplicationWindow):
             actions.add(item)
         self.tree.get_selection().connect("changed", lambda *_: self.update_sensitivity())
         self.tree.connect("row-activated", lambda *_: self.open_guest())
+        self.system_status = Gtk.Label(xalign=0, wrap=True, selectable=True, no_show_all=True)
+        inner.add(self.system_status)
         inner.add(Gtk.Label(label="Press Enter to start a machine or open its screen. On the guest screen, "
                                   "Control+Alt+G captures the keyboard and mouse, Control and Alt together "
                                   "release them, and Shift+F12 returns here. F1 lists the keys.",
@@ -213,10 +219,41 @@ class Window(Gtk.ApplicationWindow):
         model, it = self.tree.get_selection().get_selected()
         if it is None:
             return None
+        conn = self.system if model[it][3] == "system" else self.conn
+        if conn is None:
+            return None
         try:
-            return self.conn.lookupByUUIDString(model[it][2])
+            return conn.lookupByUUIDString(model[it][2])
         except libvirt.libvirtError:
             return None
+
+    def open_system(self):
+        """Open the system libvirt in the background, so the window never
+        waits for it (polkit may be asking for a password)."""
+        import threading
+
+        def work():
+            conn, reason = machines.open_system()
+            GLib.idle_add(self.system_opened, conn, reason)
+        threading.Thread(target=work, daemon=True).start()
+
+    def system_opened(self, conn, reason):
+        self.system, self.system_reason = conn, reason
+        if conn is None:
+            self.show_system_status(f"vmctl's machines can't be shown: {reason}")
+        else:
+            self.show_system_status(None)
+        self.refresh()
+        return False
+
+    def show_system_status(self, text):
+        if text:
+            self.system_status.set_text(text)
+            self.system_status.get_accessible().set_name(text)
+            self.system_status.set_can_focus(True)
+            self.system_status.show()
+        else:
+            self.system_status.hide()
 
     def selected_state(self):
         model, it = self.tree.get_selection().get_selected()
@@ -228,12 +265,25 @@ class Window(Gtk.ApplicationWindow):
         entries = []
         for domain in machines.managed(self.conn):
             try:
-                entries.append((domain.name(), machines.state(domain), domain.UUIDString()))
+                entries.append((domain.name(), machines.state(domain), domain.UUIDString(), "session"))
             except libvirt.libvirtError:
                 continue
+        if self.system is not None:
+            try:
+                for domain, kind in machines.system_machines(self.system):
+                    label = f"{domain.name()} ({'vmctl' if kind == 'vmctl' else 'system'})"
+                    entries.append((label, machines.state(domain), domain.UUIDString(), "system"))
+            except libvirt.libvirtError as exc:
+                # The system service went away: say so once, keep the rest.
+                try:
+                    self.system.close()
+                except libvirt.libvirtError:
+                    pass
+                self.system = None
+                self.show_system_status("vmctl's machines can't be shown: " + machines.system_reason(str(exc)))
         entries.sort(key=lambda row: row[0].casefold())
         if entries != [tuple(row) for row in self.rows]:
-            if [row[2] for row in entries] == [row[2] for row in self.rows]:
+            if [row[2:] for row in entries] == [tuple(row)[2:] for row in self.rows]:
                 for row, entry in zip(self.rows, entries):
                     if tuple(row) != entry:
                         row[0], row[1] = entry[0], entry[1]
@@ -308,7 +358,7 @@ class Window(Gtk.ApplicationWindow):
             if domain.isActive():
                 return
             saved = domain.hasManagedSaveImage(0)
-            machines.start(self.conn, domain)
+            machines.start(domain.connect(), domain)
             announce(self, f"{domain.name()} " + ("restored" if saved else "started"))
         self.act("start", go)
 
@@ -365,14 +415,14 @@ class Window(Gtk.ApplicationWindow):
         domain = self.selected()
         if domain is None:
             return
-        saved = SettingsWindow(self, self.conn, domain).run_settings()
+        saved = SettingsWindow(self, domain.connect(), domain).run_settings()
         self.refresh(saved.UUIDString() if saved else None)
         self.tree.grab_focus()
 
     def information(self):
         domain = self.selected()
         if domain:
-            dialogs.InfoDialog(self, self.conn, domain).run_dialog()
+            dialogs.InfoDialog(self, domain.connect(), domain).run_dialog()
 
     def new_machine(self):
         created = dialogs.NewMachineDialog(self, self.conn).run_dialog()
@@ -418,7 +468,7 @@ class Window(Gtk.ApplicationWindow):
     def clone(self):
         domain = self.selected()
         if domain:
-            copy = dialogs.clone(self, self.conn, domain)
+            copy = dialogs.clone(self, domain.connect(), domain)
             if copy:
                 self.refresh(copy.UUIDString())
                 announce(self, f"{copy.name()} cloned")
@@ -432,7 +482,7 @@ class Window(Gtk.ApplicationWindow):
     def drivers_disc(self):
         domain = self.selected()
         if domain:
-            dialogs.insert_drivers_disc(self, self.conn, domain)
+            dialogs.insert_drivers_disc(self, domain.connect(), domain)
             self.refresh(domain.UUIDString())
             self.tree.grab_focus()
 
@@ -445,7 +495,7 @@ class Window(Gtk.ApplicationWindow):
         domain = self.selected()
         if domain:
             label = domain.name()
-            if dialogs.delete(self, self.conn, domain):
+            if dialogs.delete(self, domain.connect(), domain):
                 announce(self, f"{label} deleted")
             self.refresh()
             self.tree.grab_focus()
@@ -496,7 +546,7 @@ class Window(Gtk.ApplicationWindow):
         try:
             if not domain.isActive():
                 saved = domain.hasManagedSaveImage(0)
-                domain = machines.start(self.conn, domain)
+                domain = machines.start(domain.connect(), domain)
                 announce(self, f"{domain.name()} " + ("restored" if saved else "started"))
             root = machines.live_xml(domain)
             graphics = root.find("devices/graphics")
@@ -797,7 +847,7 @@ class Window(Gtk.ApplicationWindow):
                 raise ValueError("This machine has no serial console. Turn it on in Settings, Other devices, "
                                  "then shut the machine down and start it again.")
             if not domain.isActive():
-                domain = machines.start(self.conn, domain)
+                domain = machines.start(domain.connect(), domain)
                 announce(self, f"{domain.name()} started")
             elif mx.parse(domain.XMLDesc(0)).find("devices/console") is None:
                 raise ValueError("The serial console was added after this machine started. Shut it down and "
@@ -815,7 +865,7 @@ class Window(Gtk.ApplicationWindow):
         terminal.show()
         self.show_page("console")
         self.set_title(f"{domain.name()} text console - {APP}")
-        argv = ["virsh", "-c", self.conn.getURI(), "console", "--force", domain.UUIDString()]
+        argv = ["virsh", "-c", domain.connect().getURI(), "console", "--force", domain.UUIDString()]
         terminal.spawn_async(Vte.PtyFlags.DEFAULT, None, argv, None, GLib.SpawnFlags.SEARCH_PATH, None, None,
                              -1, None, self.console_spawned, None)
         terminal.grab_focus()
@@ -859,6 +909,11 @@ class Window(Gtk.ApplicationWindow):
             except OSError:
                 pass
         self.conn.close()
+        if self.system is not None:
+            try:
+                self.system.close()
+            except libvirt.libvirtError:
+                pass
 
 
 HELP = """Usage: sona-virtual-machines [--prepare-mint | --help | --version]
@@ -911,6 +966,7 @@ def main(argv=None):
             except (libvirt.libvirtError, OSError) as exc:
                 print(f"Could not renew QEMU paths: {exc}", file=sys.stderr)
             window = Window(app, conn)
+            window.open_system()
             window.show_all()
             window.usb_button.hide()
             window.tree.grab_focus()

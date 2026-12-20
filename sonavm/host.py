@@ -233,7 +233,7 @@ def choose_firmware(descriptors, arch, machine, secure, exists=os.path.exists):
     want = FIRMWARE_ARCH.get(arch, arch)
     best = None
     for item in descriptors:
-        if item["format"] != "raw" or not item["vars"]:
+        if item["format"] != "raw" or not item["vars"] or item["vars_format"] != "raw":
             continue
         if not any(a == want and _machine_matches(m, machine) for a, m in item["targets"]):
             continue
@@ -257,6 +257,7 @@ def choose_firmware(descriptors, arch, machine, secure, exists=os.path.exists):
         return None
     item = best[1]
     return {"code": item["code"], "vars": item["vars"], "format": item["format"],
+            "features": sorted(item["features"]), "arch": want,
             "smm": "requires-smm" in item["features"],
             "secure_boot": "secure-boot" in item["features"] and "enrolled-keys" in item["features"]}
 
@@ -327,12 +328,75 @@ def convert_image(source, target, out_format, in_format=None, progress=None, can
     return proc.returncode
 
 
+def firmware_config_dir():
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return Path(config) / "qemu" / "firmware"
+
+
+def qcow2_template(vars_path):
+    """A qcow2 copy of a raw UEFI variables template, made again when the
+    raw one changed (after an update)."""
+    folder = data_dir() / "firmware"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target = folder / (os.path.basename(vars_path) + ".qcow2")
+    source = os.path.realpath(vars_path)
+    if not target.exists() or target.stat().st_mtime < os.stat(source).st_mtime:
+        make_nvram(source, target)
+    return str(target)
+
+
+def firmware_descriptor(loader):
+    """libvirt looks up every UEFI machine's firmware in QEMU's firmware
+    descriptions, and with a system libvirt installed (on NixOS in
+    /run/libvirt/nix-ovmf) it finds the raw template, fills it in, and
+    then refuses to start a machine with qcow2 variables. So Sona
+    describes its own firmware, with a qcow2 template, in the place
+    libvirt reads first for this person (~/.config/qemu/firmware).
+    Returns the qcow2 template."""
+    template = qcow2_template(loader["vars"])
+    data = {"description": "Sona Virtual Machines: " + os.path.basename(loader["code"]) + " with qcow2 variables",
+            "interface-types": ["uefi"],
+            "mapping": {"device": "flash", "mode": "split",
+                        "executable": {"filename": loader["code"], "format": loader.get("format", "raw")},
+                        "nvram-template": {"filename": template, "format": "qcow2"}},
+            "targets": [{"architecture": loader.get("arch") or "x86_64", "machines": ["*"]}],
+            "features": list(loader.get("features") or (["requires-smm"] if loader.get("smm") else [])),
+            "tags": []}
+    folder = firmware_config_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    name = "10-sona-" + os.path.basename(loader["code"]) + "-" + os.path.basename(loader["vars"]) + ".json"
+    path = folder / name
+    text = json.dumps(data, indent=2) + "\n"
+    if not path.exists() or path.read_text() != text:
+        part = path.with_name(path.name + ".part")
+        part.write_text(text)
+        os.replace(part, path)
+    return template
+
+
 def make_nvram(template, target):
     """libvirt cannot turn the raw UEFI variables template into qcow2, and
     snapshots of a running UEFI machine need qcow2. So Sona makes it."""
     Path(target).unlink(missing_ok=True)
     subprocess.run([qemu_img(), "convert", "-q", "-f", "raw", "-O", "qcow2", str(template), str(target)],
                    check=True, capture_output=True, text=True)
+
+
+# The system libvirt ----------------------------------------------------
+
+def system_reason(text):
+    """A plain reason, with the fix, for a system libvirt that cannot be
+    opened."""
+    low = text.lower()
+    if any(word in low for word in ("permission denied", "access denied", "authentication", "not authorized",
+                                    "polkit", "authorization")):
+        return ("your account may not use the system libvirt. Add it to the libvirtd group with "
+                "sudo usermod -aG libvirtd $USER (Sona Manager does this when vmctl is turned on), then log "
+                "out and in again.")
+    if any(word in low for word in ("no such file", "connection refused", "failed to connect socket")):
+        return ("the system libvirt service is not running. Turn on vmctl in Sona Manager, or start it with "
+                "sudo systemctl start libvirtd.")
+    return text
 
 
 # Sound -----------------------------------------------------------------
