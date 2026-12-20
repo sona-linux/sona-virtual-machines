@@ -1030,9 +1030,12 @@ class SettingsWindow(Gtk.Dialog):
                      lambda *_: self.response(Gtk.ResponseType.OK) or True)
         self.add_accel_group(keys)
         area = self.get_content_area()
+        self.running_note = None
         if self.running:
-            area.add(note("The machine is running. Changes you save take effect after it is shut down and "
-                          "started again. CD and DVD discs and growing a disk work at once.", focusable=True))
+            self.running_note = note("The machine is running. Changes you save take effect after it is shut "
+                                     "down and started again. CD and DVD discs and growing a disk work at once.",
+                                     focusable=True)
+            area.add(self.running_note)
         paned = Gtk.Paned()
         area.pack_start(paned, True, True, 0)
         self.categories = Gtk.ListBox()
@@ -1058,9 +1061,101 @@ class SettingsWindow(Gtk.Dialog):
             self.categories.add(row)
         self.current = None
         self.categories.connect("row-selected", self.on_row)
+        # Tab goes round in a fixed circle, as in Sona Manager: the
+        # categories, the chosen category's page, then Cancel and Save, and
+        # back to the categories. Control+Page Down and Control+Page Up go
+        # to the next and the previous category.
+        self.connect("key-press-event", self.on_key)
         self.show_all()
         self.categories.select_row(self.categories.get_row_at_index(0))
         self.categories.get_row_at_index(0).grab_focus()
+
+    def page_box(self):
+        return self.pages[self.current].box if self.current is not None else None
+
+    def inside(self, widget, container):
+        while widget is not None:
+            if widget is container:
+                return True
+            widget = widget.get_parent()
+        return False
+
+    def focus_categories(self):
+        row = self.categories.get_selected_row() or self.categories.get_row_at_index(0)
+        if row is not None:
+            row.grab_focus()
+
+    def focus_page(self, back=False):
+        box = self.page_box()
+        direction = Gtk.DirectionType.TAB_BACKWARD if back else Gtk.DirectionType.TAB_FORWARD
+        return box is not None and box.child_focus(direction)
+
+    def focus_buttons(self, back=False):
+        buttons = [b for b in self.get_action_area().get_children() if b.get_visible() and b.get_sensitive()]
+        if not buttons:
+            return False
+        (buttons[-1] if back else buttons[0]).grab_focus()
+        return True
+
+    def step_category(self, step):
+        count = len(self.pages)
+        index = ((self.current or 0) + step) % count
+        row = self.categories.get_row_at_index(index)
+        self.categories.select_row(row)
+        if self.current == index:
+            row.grab_focus()
+
+    def on_key(self, _, event):
+        key = Gdk.keyval_name(event.keyval)
+        control = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        alt = bool(event.state & Gdk.ModifierType.MOD1_MASK)
+        if control and not alt and key in ("Page_Down", "Page_Up", "KP_Page_Down", "KP_Page_Up", "Next", "Prior"):
+            self.step_category(1 if key in ("Page_Down", "KP_Page_Down", "Next") else -1)
+            return True
+        if key not in ("Tab", "ISO_Left_Tab", "KP_Tab") or control or alt:
+            return False
+        back = key == "ISO_Left_Tab" or bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+        focus = self.get_focus()
+        box = self.page_box()
+        # The circle: [note], categories, page, buttons.
+        if self.running_note is not None and focus is self.running_note:
+            if back:
+                return self.focus_buttons(back=True)
+            self.focus_categories()
+            return True
+        if self.inside(focus, self.categories):
+            if back:
+                if self.running_note is not None:
+                    self.running_note.grab_focus()
+                    return True
+                return self.focus_buttons(back=True)
+            return self.focus_page() or self.focus_buttons()
+        if box is not None and self.inside(focus, box):
+            direction = Gtk.DirectionType.TAB_BACKWARD if back else Gtk.DirectionType.TAB_FORWARD
+            if box.child_focus(direction):
+                return True
+            if back:
+                self.focus_categories()
+                return True
+            return self.focus_buttons()
+        if self.inside(focus, self.get_action_area()):
+            buttons = [b for b in self.get_action_area().get_children() if b.get_visible() and b.get_sensitive()]
+            here = buttons.index(focus) if focus in buttons else 0
+            if back and here == 0:
+                if not self.focus_page(back=True):
+                    self.focus_categories()
+                return True
+            if not back and here == len(buttons) - 1:
+                if self.running_note is not None:
+                    self.running_note.grab_focus()
+                else:
+                    self.focus_categories()
+                return True
+            buttons[here + (-1 if back else 1)].grab_focus()
+            return True
+        # Anywhere else (should not happen): back to the categories.
+        self.focus_categories()
+        return True
 
     def capabilities(self):
         if self._caps is None:

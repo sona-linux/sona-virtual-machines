@@ -572,6 +572,7 @@ def gtk_checks(conn, made):
               "settings window saves memory and clipboard")
     except Exception as exc:
         check(False, f"settings window save: {exc}")
+    tab_circle(Gtk, dialog, pump)
     dialog.destroy()
 
     for key in ("win11", "aarch64", "s390x", "old"):
@@ -676,6 +677,61 @@ def gtk_checks(conn, made):
     window.destroy()
     pump(0.3)
     GLib.idle_add(lambda: None)
+
+
+def tab_circle(Gtk, dialog, pump):
+    """Tab in the settings window goes round like Sona Manager's: from the
+    categories straight into the chosen page, through it, to the buttons,
+    and back to the categories; Shift+Tab the other way. Focus never
+    leaves those parts."""
+    from gi.repository import Gdk
+
+    def press(back=False):
+        event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+        event.key.keyval = Gdk.KEY_ISO_Left_Tab if back else Gdk.KEY_Tab
+        event.key.state = Gdk.ModifierType.SHIFT_MASK if back else 0
+        event.key.window = dialog.get_window()
+        dialog.on_key(dialog, event.key)
+        pump(0.02)
+        return dialog.get_focus()
+
+    def where(widget):
+        if dialog.inside(widget, dialog.categories):
+            return "categories"
+        if dialog.inside(widget, dialog.page_box()):
+            return "page"
+        if dialog.inside(widget, dialog.get_action_area()):
+            return "buttons"
+        return "elsewhere"
+
+    for index, page in enumerate(dialog.pages):
+        dialog.categories.select_row(dialog.categories.get_row_at_index(index))
+        pump(0.05)
+        dialog.focus_categories()
+        pump(0.02)
+        first = where(press())
+        check(first in ("page", "buttons"), f"Tab from the categories goes into {page.title} ({first})")
+        seen = [first]
+        for _ in range(80):
+            seen.append(where(press()))
+            if seen[-1] == "categories":
+                break
+        check("elsewhere" not in seen and seen[-1] == "categories",
+              f"Tab goes round {page.title} and back to the categories")
+        check(dialog.categories.get_selected_row().get_index() == index,
+              f"the category stays {page.title} while tabbing")
+        dialog.focus_categories()
+        check(where(press(back=True)) == "buttons", f"Shift+Tab from the categories goes to the buttons ({page.title})")
+        check(where(press(back=True)) in ("buttons", "page"), f"Shift+Tab goes back into {page.title}")
+    # Control+Page Down goes to the next category.
+    dialog.categories.select_row(dialog.categories.get_row_at_index(0))
+    pump(0.05)
+    event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+    event.key.keyval = Gdk.KEY_Page_Down
+    event.key.state = Gdk.ModifierType.CONTROL_MASK
+    dialog.on_key(dialog, event.key)
+    pump(0.05)
+    check(dialog.categories.get_selected_row().get_index() == 1, "Control+Page Down goes to the next category")
 
 
 def Gdk_event(Gtk, window, key):
