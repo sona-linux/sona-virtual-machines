@@ -6,7 +6,7 @@ import uuid as uuidlib
 from pathlib import Path
 
 import libvirt
-from gi.repository import Gtk
+from gi.repository import Gdk, Gtk
 
 from . import host, machines
 from . import machinexml as mx
@@ -1019,8 +1019,14 @@ class SettingsWindow(Gtk.Dialog):
         self._caps = None
         self.saved = None
         self.set_default_size(920, 640)
-        self.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Save", Gtk.ResponseType.OK)
+        # No letter keys on these two: the pages need every letter.
+        # Escape cancels, Control+S saves.
+        self.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save (Control+S)", Gtk.ResponseType.OK)
         self.set_default_response(Gtk.ResponseType.OK)
+        keys = Gtk.AccelGroup()
+        keys.connect(Gdk.KEY_s, Gdk.ModifierType.CONTROL_MASK, 0,
+                     lambda *_: self.response(Gtk.ResponseType.OK) or True)
+        self.add_accel_group(keys)
         area = self.get_content_area()
         if self.running:
             area.add(note("The machine is running. Changes you save take effect after it is shut down and "

@@ -400,13 +400,37 @@ class RefreshPaths(unittest.TestCase):
         found = {"x86_64": "/new/qemu", "virtiofsd": "/new/virtiofsd"}
         changed = mx.refresh_paths(root, found.get,
                                    lambda *a: {"code": "/new/CODE.fd", "vars": "/new/VARS.fd"},
-                                   lambda path: path.startswith("/new") or path.startswith("/d"))
+                                   lambda path: not (path.startswith("/new") or path.startswith("/d")))
         self.assertTrue(changed)
         self.assertEqual(root.findtext("devices/emulator"), "/new/qemu")
         self.assertEqual(root.findtext("os/loader"), "/new/CODE.fd")
         self.assertEqual(mx.mark_get(root, "nvram-template"), "/new/VARS.fd")
         self.assertEqual(root.find("devices/filesystem/binary").get("path"), "/new/virtiofsd")
-        self.assertFalse(mx.refresh_paths(root, found.get, lambda *a: None, lambda path: True))
+        self.assertFalse(mx.refresh_paths(root, found.get, lambda *a: None, lambda path: False))
+        self.assertFalse(mx.refresh_paths(root, found.get,
+                                          lambda *a: {"code": "/new/CODE.fd", "vars": "/new/VARS.fd"},
+                                          lambda path: True))
+
+
+class StableLinks(unittest.TestCase):
+    def test_links(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old = os.environ.get("XDG_DATA_HOME")
+            os.environ["XDG_DATA_HOME"] = folder
+            try:
+                self.assertEqual(host.stable("/usr/bin/qemu-system-x86_64"), "/usr/bin/qemu-system-x86_64")
+                self.assertIsNone(host.stable(None))
+                real = os.path.realpath(sys.executable)
+                if real.startswith("/nix/store/"):
+                    link = host.stable(real)
+                    self.assertTrue(link.startswith(folder) and os.path.islink(link))
+                    self.assertEqual(os.path.realpath(link), real)
+                    self.assertEqual(host.stable(real), link)
+            finally:
+                if old is None:
+                    os.environ.pop("XDG_DATA_HOME")
+                else:
+                    os.environ["XDG_DATA_HOME"] = old
 
 
 class Firmware_Descriptors(unittest.TestCase):

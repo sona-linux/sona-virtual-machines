@@ -48,6 +48,64 @@ def disks_dir():
     return path
 
 
+def links_dir():
+    path = data_dir() / "links"
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
+def stable(path):
+    """On NixOS, QEMU and the firmware live under /nix/store, in a folder
+    whose name changes with every update, and the old one is deleted
+    later. libvirt refuses a machine whose QEMU is gone. So machines
+    point at a link in Sona's own folder, and refresh_links() points
+    the links at the current files each time the program starts.
+    Other paths (such as /usr/bin on Arch) stay as they are."""
+    if not path or not str(path).startswith("/nix/store/"):
+        return path
+    link = links_dir() / os.path.basename(path)
+    target = os.path.realpath(path)
+    try:
+        if os.path.realpath(link) == target and os.path.islink(link):
+            return str(link)
+    except OSError:
+        pass
+    temporary = link.with_name(link.name + ".new")
+    temporary.unlink(missing_ok=True)
+    os.symlink(target, temporary)
+    os.replace(temporary, link)
+    return str(link)
+
+
+def refresh_links():
+    """Point every link at the current QEMU, virtiofsd and firmware.
+    Returns the names of links that were changed."""
+    changed = []
+    try:
+        links = [entry for entry in links_dir().iterdir() if entry.is_symlink()]
+    except OSError:
+        return changed
+    firmware = None
+    for link in links:
+        name = link.name
+        if name.startswith("qemu-system-") or name == "qemu-img":
+            current = which(name)
+        elif name == "virtiofsd":
+            current = _raw_virtiofsd()
+        else:
+            if firmware is None:
+                firmware = {}
+                for item in read_firmware(firmware_dirs()):
+                    for key in ("code", "vars"):
+                        if item[key]:
+                            firmware.setdefault(os.path.basename(item[key]), item[key])
+            current = firmware.get(name)
+        if current and os.path.exists(current) and os.path.realpath(current) != os.path.realpath(link):
+            stable(current)
+            changed.append(name)
+    return changed
+
+
 def downloads_dir():
     path = Path.home() / "Downloads"
     return path if path.is_dir() else Path.home()
@@ -64,10 +122,14 @@ def find_emulator(arch):
     if arch == "virtiofsd":
         return find_virtiofsd()
     name = QEMU_BINARY.get(arch)
-    return which(name) if name else None
+    return stable(which(name)) if name else None
 
 
 def find_virtiofsd():
+    return stable(_raw_virtiofsd())
+
+
+def _raw_virtiofsd():
     found = which("virtiofsd")
     if found:
         return found
@@ -118,7 +180,7 @@ def firmware_dirs():
     config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
     dirs += [os.path.join(config, "qemu", "firmware"), "/etc/qemu/firmware", "/usr/share/qemu/firmware"]
     for arch in QEMU_BINARY:
-        emulator = find_emulator(arch)
+        emulator = which(QEMU_BINARY[arch])
         if emulator:
             share = Path(os.path.realpath(emulator)).parent.parent / "share" / "qemu" / "firmware"
             if str(share) not in dirs:
@@ -202,7 +264,10 @@ def choose_firmware(descriptors, arch, machine, secure, exists=os.path.exists):
 def find_loader(arch, machine, firmware):
     if firmware not in ("uefi", "uefi-secure"):
         return None
-    return choose_firmware(read_firmware(firmware_dirs()), arch, machine, firmware == "uefi-secure")
+    found = choose_firmware(read_firmware(firmware_dirs()), arch, machine, firmware == "uefi-secure")
+    if found:
+        found = dict(found, code=stable(found["code"]), vars=stable(found["vars"]))
+    return found
 
 
 # Disk images -----------------------------------------------------------

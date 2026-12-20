@@ -27,7 +27,7 @@ class NewMachineDialog(Gtk.Dialog):
                          transient_for=parent, modal=True)
         self.conn = conn
         self.plan = plan
-        self.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Import" if importing else "_Create",
+        self.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "_Import" if importing else "C_reate",
                          Gtk.ResponseType.OK)
         self.set_default_response(Gtk.ResponseType.OK)
         form = Form()

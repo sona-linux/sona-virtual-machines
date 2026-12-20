@@ -46,7 +46,7 @@ class Window(Gtk.ApplicationWindow):
     def __init__(self, app, conn):
         super().__init__(application=app, title=APP)
         self.conn = conn
-        self.session = self.display = self.audio = self.vnc = self.vnc_socket = None
+        self.session = self.display = self.audio = self.vnc = None
         self.terminal = self.console_pid = None
         self.fullscreen_on = False
         self.set_default_size(860, 580)
@@ -502,15 +502,14 @@ class Window(Gtk.ApplicationWindow):
         if sock_path:
             conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             conn.connect(sock_path)
-            self.vnc_socket = conn
-            fd = conn.fileno()
+            fd = conn.detach()  # gtk-vnc owns and closes it
         else:
             fd = domain.openGraphicsFD(0, libvirt.VIR_DOMAIN_OPEN_GRAPHICS_SKIPAUTH)
         resize = mx.mark_get(machines.inactive_xml(domain), "resize-guest", "yes") == "yes"
         vnc.set_scaling(True)
         vnc.set_allow_resize(resize)
         vnc.set_keyboard_grab(True)
-        vnc.connect("vnc-disconnected", lambda *_: self.leave_guest())
+        vnc.connect("vnc-disconnected", lambda widget: widget is self.vnc and self.leave_guest())
         name(vnc, "Guest screen. Shift+F12 returns to the machine list.")
         self.usb_button.set_visible(False)
         self.enter_guest(domain)
@@ -606,9 +605,6 @@ class Window(Gtk.ApplicationWindow):
             vnc, self.vnc = self.vnc, None
             vnc.close()
             vnc.destroy()
-        if self.vnc_socket:
-            self.vnc_socket.close()
-            self.vnc_socket = None
         self.audio = None
         self.back_to_list(quiet)
 
@@ -649,7 +645,7 @@ class Window(Gtk.ApplicationWindow):
         self.terminal = terminal
         name(terminal, f"Text console of {domain.name()}. Shift+F12 returns to the machine list.")
         terminal.set_scrollback_lines(10000)
-        terminal.connect("child-exited", lambda *_: self.console_closed(terminal))
+        self.console_handler = terminal.connect("child-exited", lambda *_: self.console_closed(terminal))
         self.console.pack_start(terminal, True, True, 0)
         terminal.show()
         self.show_page("console")
@@ -675,14 +671,17 @@ class Window(Gtk.ApplicationWindow):
     def leave_console(self):
         terminal, self.terminal = self.terminal, None
         pid, self.console_pid = self.console_pid, None
+        if terminal:
+            terminal.disconnect(self.console_handler)
+            self.console.remove(terminal)
         if pid:
             try:
                 os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
-        if terminal:
-            terminal.destroy()
         self.back_to_list()
+        if terminal:
+            GLib.idle_add(terminal.destroy)
 
     def on_destroy(self, *_):
         GLib.source_remove(self.timer)
@@ -711,6 +710,7 @@ session service (qemu:///session), by keyboard and screen reader.
 def prepare_mint():
     conn = machines.open_connection()
     try:
+        machines.keep_paths_alive(conn)
         for domain in machines.managed(conn):
             if domain.name() == "Linux Mint 27 MATE Beta":
                 return 0
@@ -731,6 +731,8 @@ def main(argv=None):
         return 0
     if len(argv) == 2 and argv[1] == "--prepare-mint":
         return prepare_mint()
+    GLib.set_prgname("sona-virtual-machines")
+    GLib.set_application_name(APP)
     app = Gtk.Application(application_id="org.sona.VirtualMachines", flags=Gio.ApplicationFlags.FLAGS_NONE)
 
     def activate(app):
@@ -738,7 +740,12 @@ def main(argv=None):
             app.get_active_window().present()
             return
         try:
-            window = Window(app, machines.open_connection())
+            conn = machines.open_connection()
+            try:
+                machines.keep_paths_alive(conn)
+            except (libvirt.libvirtError, OSError) as exc:
+                print(f"Could not renew QEMU paths: {exc}", file=sys.stderr)
+            window = Window(app, conn)
             window.show_all()
             window.usb_button.hide()
             window.tree.grab_focus()

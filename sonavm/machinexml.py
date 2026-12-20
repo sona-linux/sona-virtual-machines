@@ -938,10 +938,13 @@ def set_other(root, values):
     dev = devices(root)
     have_usb = get_usb(root)["controller"] != "none"
     if values.get("serial") and dev.find("serial") is None and dev.find("console") is None:
-        ET.SubElement(dev, "serial", type="pty")
-        console = ET.SubElement(dev, "console", type="pty")
         if get_processor(root)["arch"] == "s390x":
+            # IBM Z has one operator console (SCLP) and no serial port.
+            console = ET.SubElement(dev, "console", type="pty")
             ET.SubElement(console, "target", type="sclp")
+        else:
+            ET.SubElement(dev, "serial", type="pty")
+            ET.SubElement(dev, "console", type="pty")
     elif not values.get("serial"):
         drop(dev, "serial")
         drop(dev, "console")
@@ -1152,36 +1155,39 @@ SNAPSHOT_STATES = {"running": "Running", "shutoff": "Powered off", "paused": "Pa
 
 # Keeping store paths alive --------------------------------------------
 
-def refresh_paths(root, find_emulator, find_loader, exists):
+def refresh_paths(root, find_emulator, find_loader, stale):
     """After an update the QEMU and firmware files move (on NixOS they
     live in the store under a new name). Point the machine at the
     current ones. FIND_EMULATOR(arch) and FIND_LOADER(arch, machine,
-    firmware) give the new files, EXISTS(path) checks a file. Returns
+    firmware) give the files to use; STALE(path) says a path must be
+    renewed (it is gone, or it is a store path that will go). Returns
     True when something changed."""
     changed = False
     arch = get_processor(root)["arch"]
     emulator = root.find("devices/emulator")
-    if emulator is not None and emulator.text and not exists(emulator.text):
+    if emulator is not None and emulator.text and stale(emulator.text):
         new = find_emulator(arch)
-        if new:
+        if new and new != emulator.text:
             emulator.text = new
             changed = True
     loader = root.find("os/loader")
-    if loader is not None and loader.text and not exists(loader.text):
+    template = mark_get(root, "nvram-template")
+    nv = root.find("os/nvram")
+    if loader is not None and loader.text and (stale(loader.text) or (template and stale(template)) or
+                                               (nv is not None and nv.get("template") and stale(nv.get("template")))):
         info = find_loader(arch, get_processor(root)["machine"], get_firmware(root)["firmware"])
-        if info:
+        if info and (info["code"] != loader.text or (template and info["vars"] != template)):
             loader.text = info["code"]
-            nv = root.find("os/nvram")
             if nv is not None and nv.get("template"):
                 nv.set("template", info["vars"])
-            if mark_get(root, "nvram-template"):
+            if template:
                 mark(root, nvram_template=info["vars"])
             changed = True
     for fs in root.findall("devices/filesystem"):
         binary = fs.find("binary")
-        if binary is not None and binary.get("path") and not exists(binary.get("path")):
+        if binary is not None and binary.get("path") and stale(binary.get("path")):
             new = find_emulator("virtiofsd")
-            if new:
+            if new and new != binary.get("path"):
                 binary.set("path", new)
                 changed = True
     return changed

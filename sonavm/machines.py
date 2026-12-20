@@ -115,7 +115,7 @@ def create_machine(conn, spec):
     if needs_uefi(arch) and spec.get("firmware", "bios") == "bios":
         spec["firmware"] = "uefi"
     for iso in spec.get("isos") or ([spec["iso"]] if spec.get("iso") else []):
-        if not Path(iso).is_file():
+        if iso and not Path(iso).is_file():
             raise ValueError(f"The file {iso} could not be found.")
     made = []
     try:
@@ -141,11 +141,55 @@ def create_machine(conn, spec):
 
 # Starting and keeping paths right -------------------------------------
 
+def stale(path):
+    return not os.path.exists(path) or path.startswith("/nix/store/")
+
+
 def refresh_paths(conn, domain):
     root = inactive_xml(domain)
-    if mx.refresh_paths(root, host.find_emulator, host.find_loader, os.path.exists):
+    if mx.refresh_paths(root, host.find_emulator, host.find_loader, stale):
         domain = define(conn, root)
     return domain
+
+
+def config_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return Path(base) / "libvirt" / "qemu"
+
+
+def keep_paths_alive(conn):
+    """At start: renew the links, point every Sona machine at them, and
+    define again any Sona machine libvirt could not load because its
+    QEMU was gone (its file is still in libvirt's folder). Returns the
+    names of machines brought back."""
+    host.refresh_links()
+    known = set()
+    for domain in conn.listAllDomains():
+        known.add(domain.UUIDString())
+        try:
+            if mx.is_managed(inactive_xml(domain)):
+                refresh_paths(conn, domain)
+        except (libvirt.libvirtError, OSError):
+            continue
+    back = []
+    try:
+        files = sorted(config_dir().glob("*.xml"))
+    except OSError:
+        files = []
+    for path in files:
+        try:
+            root = mx.parse(path.read_text())
+        except (OSError, mx.ET.ParseError):
+            continue
+        if root.tag != "domain" or not mx.is_managed(root) or root.findtext("uuid") in known:
+            continue
+        mx.refresh_paths(root, host.find_emulator, host.find_loader, stale)
+        try:
+            define(conn, root)
+            back.append(root.findtext("name"))
+        except libvirt.libvirtError:
+            continue
+    return back
 
 
 def start(conn, domain, paused=False):
