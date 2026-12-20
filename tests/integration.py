@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""Integration test. Run it only through tests/run-integration.sh, which
+builds the program and starts this inside tests/private-env.sh: a
+private HOME, XDG folders, D-Bus session, libvirt session and Xvfb.
+
+It proves first that the libvirt session is the private one, then
+defines machines with many settings (libvirt checks the XML against its
+schema), starts small machines without a system, drives every power
+action, snapshots, clone, delete, import and export, and opens the
+window on the hidden display to check that every control has a name.
+"""
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+import libvirt
+
+from sonavm import host, machines
+from sonavm import machinexml as mx
+
+FAILED = []
+BASE = Path(os.environ.get("SVM_TEST_DIR", "/nonexistent"))
+WORK = BASE / "work"
+
+
+def check(ok, text):
+    print(("PASS " if ok else "FAIL ") + text, flush=True)
+    if not ok:
+        FAILED.append(text)
+    return ok
+
+
+def stop(text):
+    print("STOP " + text, flush=True)
+    sys.exit(2)
+
+
+# 1. Prove the world is private ----------------------------------------
+
+def prove_private():
+    run = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not run.startswith("/tmp/") or run != str(BASE / "run"):
+        stop(f"XDG_RUNTIME_DIR is {run!r}, not the private folder")
+    if os.environ.get("HOME") != str(BASE / "home"):
+        stop("HOME is not private")
+    if os.environ.get("DISPLAY") in (None, "", ":0", ":0.0"):
+        stop("no private display")
+    conn = machines.open_connection()
+    if conn.getURI() != "qemu:///session":
+        stop("not the session connection")
+    sock = Path(run) / "libvirt" / "virtqemud-sock"
+    pidfile = Path(run) / "libvirt" / "virtqemud.pid"
+    if not sock.exists() or not pidfile.exists():
+        stop("the libvirt session socket is not in the private folder")
+    pid = pidfile.read_text().strip()
+    environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    if f"XDG_RUNTIME_DIR={run}".encode() not in environ:
+        stop("the libvirt session daemon is not the private one")
+    if conn.listAllDomains():
+        stop("the private libvirt session already has machines; it is not new")
+    check(True, f"private libvirt session, daemon {pid}, socket {sock}")
+    return conn
+
+
+def wait(predicate, seconds=20.0):
+    return machines.wait_for(predicate, seconds)
+
+
+def qemu_img(*args):
+    return subprocess.run([host.qemu_img(), *args], check=True, capture_output=True, text=True).stdout
+
+
+def define_round_trip(conn, root, text):
+    try:
+        domain = machines.define(conn, root)
+    except libvirt.libvirtError as exc:
+        check(False, f"{text}: libvirt refused the XML: {exc}")
+        return None
+    again = machines.inactive_xml(domain)
+    check(mx.is_managed(again), f"{text}: defined and still marked as Sona's")
+    return domain
+
+
+# 2. Machines of many kinds ---------------------------------------------
+
+def make_machines(conn):
+    iso = WORK / "fake.iso"
+    iso.write_bytes(b"\0" * 2 ** 20)
+    made = {}
+    specs = {
+        "linux": {"name": "Linux test", "iso": str(iso), "memory": 256, "vcpus": 1, "size": 1, "os": "linux"},
+        "win11": {"name": "Windows 11 test", "iso": str(iso), "memory": 512, "vcpus": 2, "size": 1,
+                  "os": "windows11", "firmware": "uefi-secure", "tpm": True},
+        "uefi": {"name": "UEFI test", "memory": 256, "vcpus": 1, "size": 1, "os": "linux", "firmware": "uefi"},
+        "pc": {"name": "Old PC test", "memory": 256, "vcpus": 1, "size": 1, "os": "other", "machine": "pc"},
+        "i686": {"name": "32-bit test", "arch": "i686", "memory": 256, "vcpus": 1, "size": 1, "os": "linux"},
+        "aarch64": {"name": "ARM test", "arch": "aarch64", "memory": 512, "vcpus": 1, "size": 1, "os": "linux"},
+        "riscv64": {"name": "RISC-V test", "arch": "riscv64", "memory": 512, "vcpus": 1, "size": 1, "os": "linux"},
+        "ppc64le": {"name": "POWER test", "arch": "ppc64le", "memory": 512, "vcpus": 1, "size": 1, "os": "linux"},
+        "s390x": {"name": "IBM Z test", "arch": "s390x", "memory": 512, "vcpus": 1, "size": 1, "os": "linux"},
+    }
+    for key, spec in specs.items():
+        try:
+            domain = machines.create_machine(conn, spec)
+            made[key] = domain
+            root = machines.inactive_xml(domain)
+            check(mx.get_processor(root)["arch"] == spec.get("arch", "x86_64"), f"{spec['name']}: defined")
+        except (libvirt.libvirtError, ValueError, OSError) as exc:
+            check(False, f"{spec['name']}: could not be made: {exc}")
+    root = machines.inactive_xml(made["win11"])
+    fw = mx.get_firmware(root)
+    check(fw["firmware"] == "uefi-secure" and fw["tpm"], "Windows 11 machine has Secure Boot and TPM")
+    check(Path(root.find("os/nvram").text).exists(), "Windows 11 machine has its own qcow2 UEFI variables")
+    check(root.find("os/loader").get("secure") == "yes", "Windows 11 loader is the SMM build")
+    check(mx.get_firmware(machines.inactive_xml(made["aarch64"]))["firmware"] == "uefi",
+          "ARM machine got UEFI by itself")
+    try:
+        machines.create_machine(conn, specs["linux"])
+        check(False, "a second machine of the same name is refused")
+    except ValueError:
+        check(True, "a second machine of the same name is refused")
+    return made
+
+
+# 3. Every setting through libvirt's schema -----------------------------
+
+def every_setting(conn, domain):
+    for index in ("", "2", "3", "4"):
+        qemu_img("create", "-q", "-f", "qcow2", str(WORK / f"extra{index}.qcow2"), "64M")
+    root = machines.inactive_xml(domain)
+    steps = [
+        ("general", lambda r: mx.set_general(r, {"description": "Made by the test", "os": "linux"})),
+        ("processor topology", lambda r: mx.set_processor(r, {"vcpus": 4, "topology": True, "sockets": 1,
+                                                              "cores": 2, "threads": 2,
+                                                              "cpu_mode": "host-model", "virt_type": "kvm"})),
+        ("named processor", lambda r: mx.set_processor(r, {"vcpus": 2, "cpu_mode": "custom",
+                                                           "cpu_model": "qemu64", "virt_type": "kvm"})),
+        ("memory shared", lambda r: mx.set_memory(r, {"memory": 512, "current": 384, "balloon": True,
+                                                      "shared": True})),
+        ("hugepages", lambda r: mx.set_memory(r, {"memory": 512, "balloon": False, "hugepages": True})),
+        ("memory plain", lambda r: mx.set_memory(r, {"memory": 256, "balloon": True})),
+        ("boot menu and tpm", lambda r: (mx.set_boot_menu(r, True), mx.set_tpm(r, True))),
+        ("no tpm", lambda r: mx.set_tpm(r, False)),
+        ("boot order", lambda r: mx.set_boot_order(r, [("net:0", True), ("disk:vda", True)])),
+        ("sata disk", lambda r: mx.add_disk(r, str(WORK / "extra.qcow2"), "qcow2", "sata", cache="none",
+                                            discard="unmap")),
+        ("scsi disk", lambda r: mx.add_disk(r, str(WORK / "extra2.qcow2"), "qcow2", "scsi", cache="writeback")),
+        ("nvme disk", lambda r: mx.add_disk(r, str(WORK / "extra3.qcow2"), "qcow2", "nvme")),
+        ("usb disk", lambda r: mx.add_disk(r, str(WORK / "extra4.qcow2"), "qcow2", "usb", readonly=True)),
+        ("bus change", lambda r: mx.update_disk(r, "sdb", {"bus": "virtio"})),
+        ("second cd drive", lambda r: mx.add_disk(r, None, "raw", "scsi", device="cdrom")),
+        ("passt port forward", lambda r: mx.update_interface(r, 0, {"type": "passt", "model": "virtio",
+                                                                    "forwards": [("tcp", 22222, 22)]})),
+        ("bridge", lambda r: mx.add_interface(r, {"type": "bridge", "source": "br0", "model": "e1000e"})),
+        ("libvirt network", lambda r: mx.add_interface(r, {"type": "network", "source": "default",
+                                                           "model": "rtl8139", "link": False})),
+        ("vnc", lambda r: mx.set_display(r, {"graphics": "vnc", "video": "qxl"})),
+        ("headless", lambda r: mx.set_display(r, {"graphics": "none", "video": "bochs"})),
+        ("virgl", lambda r: mx.set_display(r, {"graphics": "spice", "video": "virtio", "accel3d": True})),
+        ("ramfb", lambda r: mx.set_display(r, {"graphics": "spice", "video": "ramfb"})),
+        ("spice", lambda r: mx.set_display(r, {"graphics": "spice", "video": "virtio", "clipboard": False})),
+        ("sound ich6 microphone", lambda r: mx.set_sound(r, {"model": "ich6", "microphone": True})),
+        ("sound ac97", lambda r: mx.set_sound(r, {"model": "ac97"})),
+        ("sound sb16", lambda r: mx.set_sound(r, {"model": "sb16"})),
+        ("sound usb", lambda r: mx.set_sound(r, {"model": "usb"})),
+        ("no sound", lambda r: mx.set_sound(r, {"model": "none"})),
+        ("sound ich9", lambda r: mx.set_sound(r, {"model": "ich9"})),
+        ("usb 2", lambda r: mx.set_usb(r, {"controller": "usb2", "redirect": True})),
+        ("usb host device", lambda r: mx.set_usb(r, {"controller": "usb3", "redirect": True,
+                                                     "hostdevs": [("1d6b", "0104")]})),
+        ("virtiofs", lambda r: mx.add_filesystem(r, str(WORK), "work", "virtiofs", binary=host.find_virtiofsd())),
+        ("9p", lambda r: mx.add_filesystem(r, str(BASE / "home"), "home", "9p", readonly=True)),
+        ("other devices", lambda r: mx.set_other(r, {"serial": True, "guest_agent": True, "spice_agent": True,
+                                                     "rng": True, "tablet": True, "keyboard": True,
+                                                     "watchdog": "i6300esb", "watchdog_action": "poweroff"})),
+        ("pci passthrough", lambda r: mx.set_pci_hostdevs(r, ["0000:01:00.0"])),
+        ("no pci", lambda r: mx.set_pci_hostdevs(r, [])),
+        ("platform pc", lambda r: mx.set_platform(r, "x86_64", "pc", host.find_emulator("x86_64"))),
+        ("platform q35", lambda r: mx.set_platform(r, "x86_64", "q35", host.find_emulator("x86_64"))),
+    ]
+    for text, step in steps:
+        try:
+            step(root)
+        except ValueError as exc:
+            check(False, f"setting {text}: {exc}")
+            continue
+        try:
+            machines.define(conn, root)
+            root = machines.inactive_xml(domain)
+            check(True, f"setting {text}: libvirt accepts it")
+        except libvirt.libvirtError as exc:
+            check(False, f"setting {text}: libvirt refused: {exc}")
+            root = machines.inactive_xml(domain)
+    root = machines.inactive_xml(domain)
+    check(mx.get_general(root)["description"] == "Made by the test", "round trip: description")
+    check(mx.get_sound(root)["model"] == "ich9", "round trip: sound")
+    check([f["target"] for f in mx.list_filesystems(root)] == ["work", "home"], "round trip: shared folders")
+    check(mx.list_interfaces(root)[0]["forwards"] == [("tcp", 22222, 22)], "round trip: port forward")
+    check(mx.get_other(root)["watchdog"] == "i6300esb", "round trip: watchdog")
+    check(not mx.get_display(root)["clipboard"], "round trip: clipboard off")
+    order = [i["key"] for i in mx.get_boot_order(root) if i["enabled"]]
+    check(order[:2] == ["net:0", "disk:vda"], f"round trip: boot order {order}")
+
+
+# 4. Running machines ---------------------------------------------------
+
+def running_machine(conn, domain):
+    name = domain.name()
+    domain = machines.start(conn, domain)
+    check(wait(lambda: machines.state(domain) == "Running"), f"{name}: started")
+    domain.suspend()
+    check(wait(lambda: machines.state(domain) == "Paused"), f"{name}: paused")
+    domain.resume()
+    check(wait(lambda: machines.state(domain) == "Running"), f"{name}: resumed")
+    machines.send_keys(domain, ["ctrl", "alt", "delete"])
+    check(True, f"{name}: Control+Alt+Delete sent")
+    domain.reset(0)
+    check(machines.state(domain) == "Running", f"{name}: reset")
+    snap = machines.take_snapshot(domain, "Live snapshot", "while running")
+    check(snap.getName() == "Live-snapshot", f"{name}: live snapshot")
+    machines.revert_snapshot(domain, "Live-snapshot")
+    check(wait(lambda: machines.state(domain) == "Running"), f"{name}: reverted to the live snapshot")
+    root = machines.live_xml(domain)
+    cd = mx.list_disks(root, "cdrom")[0]["target"]
+    node = mx.set_media(root, cd, None)
+    domain.updateDeviceFlags(mx.device_xml(node), libvirt.VIR_DOMAIN_AFFECT_LIVE)
+    check(mx.list_disks(machines.live_xml(domain), "cdrom")[0]["path"] == "", f"{name}: disc ejected while running")
+    node = mx.set_media(machines.live_xml(domain), cd, str(WORK / "fake.iso"))
+    domain.updateDeviceFlags(mx.device_xml(node), libvirt.VIR_DOMAIN_AFFECT_LIVE)
+    check(mx.list_disks(machines.live_xml(domain), "cdrom")[0]["path"].endswith("fake.iso"),
+          f"{name}: disc put in while running")
+    domain.blockResize("vda", 2 * 2 ** 30, libvirt.VIR_DOMAIN_BLOCK_RESIZE_BYTES)
+    check(domain.blockInfo("vda")[0] == 2 * 2 ** 30, f"{name}: disk grown while running")
+    lines = machines.information(conn, domain)
+    check(any(line.startswith("Processor time used") for line in lines), f"{name}: information while running")
+    check(any("Guest agent" in line for line in lines), f"{name}: information says the guest agent is missing")
+    domain.managedSave(0)
+    check(machines.state(domain) == "Saved", f"{name}: saved and stopped")
+    machines.start(conn, domain)
+    check(wait(lambda: machines.state(domain) == "Running"), f"{name}: restored from saved state")
+    domain.destroy()
+    check(machines.state(domain) == "Powered off", f"{name}: forced off")
+    machines.take_snapshot(domain, "Off snapshot")
+    names = [s["name"] for s in machines.snapshots(domain)]
+    check(names == ["Live-snapshot", "Off-snapshot"], f"{name}: snapshot list {names}")
+    machines.delete_snapshot(domain, "Off-snapshot")
+    check([s["name"] for s in machines.snapshots(domain)] == ["Live-snapshot"], f"{name}: snapshot deleted")
+
+
+def boot_only(conn, domain, seconds=3):
+    name = domain.name()
+    try:
+        machines.start(conn, domain)
+        check(wait(lambda: machines.state(domain) == "Running"), f"{name}: started")
+        time.sleep(seconds)
+        if mx.get_processor(machines.inactive_xml(domain))["arch"] != "s390x":
+            # IBM Z with no system stops itself ("disabled wait"); the rest keep running.
+            check(machines.state(domain) == "Running", f"{name}: still running after {seconds} seconds")
+    except libvirt.libvirtError as exc:
+        check(False, f"{name}: could not start: {exc}")
+    finally:
+        if domain.isActive():
+            domain.destroy()
+
+
+def uefi_snapshot(conn, domain):
+    name = domain.name()
+    machines.start(conn, domain)
+    check(wait(lambda: machines.state(domain) == "Running"), f"{name}: started with OVMF and swtpm")
+    try:
+        machines.take_snapshot(domain, "UEFI live")
+        check(True, f"{name}: live snapshot of a UEFI machine")
+    except (libvirt.libvirtError, ValueError) as exc:
+        check(False, f"{name}: live snapshot of a UEFI machine: {exc}")
+    domain.destroy()
+
+
+def moved_paths(conn, domain):
+    links = host.links_dir()
+    emulator = machines.inactive_xml(domain).findtext("devices/emulator")
+    check(emulator.startswith(str(links)), f"machines point at Sona's stable QEMU link ({emulator})")
+    # An update moved QEMU: the old place is gone.
+    old = WORK / "old-qemu"
+    old.mkdir()
+    os.symlink(os.path.realpath(emulator), old / "qemu-system-x86_64")
+    root = machines.inactive_xml(domain)
+    root.find("devices/emulator").text = str(old / "qemu-system-x86_64")
+    machines.define(conn, root)
+    (old / "qemu-system-x86_64").unlink()
+    machines.start(conn, domain)
+    check(wait(lambda: machines.state(domain) == "Running"), "a machine whose QEMU moved starts again")
+    check(machines.inactive_xml(domain).findtext("devices/emulator") == emulator, "the QEMU path was renewed")
+    domain.destroy()
+    # A link pointing at a QEMU that is gone is pointed at the current one.
+    link = links / "qemu-system-x86_64"
+    real = os.path.realpath(link)
+    link.unlink()
+    os.symlink("/nix/store/00000000000000000000000000000000-gone/bin/qemu-system-x86_64", link)
+    changed = host.refresh_links()
+    check("qemu-system-x86_64" in changed and os.path.realpath(link) == real, "stale links are renewed")
+    # A Sona machine libvirt could not load is defined again from its file.
+    root = machines.inactive_xml(domain)
+    root.find("name").text = "Lost test"
+    root.find("uuid").text = "11111111-2222-3333-4444-555555555555"
+    root.find("devices/emulator").text = "/nix/store/00000000000000000000000000000000-gone/bin/qemu-system-x86_64"
+    for disk in root.findall("devices/disk"):
+        root.find("devices").remove(disk)
+    drop_nvram = root.find("os")
+    for tag in ("loader", "nvram"):
+        node = drop_nvram.find(tag)
+        if node is not None:
+            drop_nvram.remove(node)
+    (machines.config_dir() / "Lost test.xml").write_text(mx.to_string(root))
+    back = machines.keep_paths_alive(conn)
+    check(back == ["Lost test"], f"a lost Sona machine is brought back ({back})")
+    lost = conn.lookupByName("Lost test")
+    check(lost.XMLDesc(0) and mx.parse(lost.XMLDesc(0)).findtext("devices/emulator") == emulator,
+          "and points at the stable QEMU link")
+    lost.undefineFlags(libvirt.VIR_DOMAIN_UNDEFINE_NVRAM)
+
+
+def firmware_change(conn, domain):
+    root = machines.inactive_xml(domain)
+    changed = machines.apply_firmware(root, "uefi", running=False)
+    machines.define(conn, root)
+    root = machines.inactive_xml(domain)
+    check(changed and mx.get_firmware(root)["firmware"] == "uefi", "BIOS machine changed to UEFI")
+    boot_only(conn, domain, 1)
+    root = machines.inactive_xml(domain)
+    machines.apply_firmware(root, "bios", running=False)
+    machines.define(conn, root)
+    check(mx.get_firmware(machines.inactive_xml(domain))["firmware"] == "bios", "and back to BIOS")
+
+
+# 5. Clone, rename, delete ----------------------------------------------
+
+def clone_and_delete(conn, domain):
+    plan = machines.plan_clone(conn, domain, "Clone test")
+    machines.copy_files(plan["copies"], lambda f: None, lambda: False)
+    copy = machines.finish_clone(conn, plan)
+    root = machines.inactive_xml(copy)
+    files = machines.files_of(root)
+    check(copy.name() == "Clone test" and all(Path(f).exists() for f in files), "clone made with its own disks")
+    check(set(files).isdisjoint(machines.files_of(machines.inactive_xml(domain))), "clone shares no files")
+    machines.rename(copy, "Clone renamed")
+    check(copy.name() == "Clone renamed", "renamed")
+    kept = machines.delete_machine(conn, copy, True)
+    check(not kept and not any(Path(f).exists() for f in files), "deleted with its disk files")
+    check(not machines.name_taken(conn, "Clone renamed"), "deleted machine is gone")
+
+
+# 6. Import and export --------------------------------------------------
+
+def import_export(conn):
+    folder = WORK / "vmware" / "Old Machine"
+    folder.mkdir(parents=True)
+    qemu_img("create", "-q", "-f", "vmdk", str(folder / "Old Machine.vmdk"), "1G")
+    (folder / "Old Machine.vmx").write_text(
+        '.encoding = "UTF-8"\ndisplayName = "Old Machine"\nguestOS = "ubuntu-64"\nmemsize = "768"\n'
+        'numvcpus = "2"\nfirmware = "efi"\nscsi0.present = "TRUE"\nscsi0:0.present = "TRUE"\n'
+        'scsi0:0.fileName = "Old Machine.vmdk"\nethernet0.present = "TRUE"\nethernet0.virtualDev = "vmxnet3"\n'
+        'sound.present = "TRUE"\n')
+    plan = machines.import_plan(folder / "Old Machine.vmx")
+    machines.run_import_copies(plan, False, lambda f: None, lambda: False)
+    spec = {"name": plan["name"], "os": plan["os"], "firmware": plan["firmware"], "memory": plan["memory"],
+            "vcpus": plan["vcpus"], "disks": machines.import_disks(plan, False), "net_model": plan["net_model"],
+            "sound": plan["sound"], "uuid": plan["uuid"], "isos": [None]}
+    domain = machines.create_machine(conn, spec)
+    root = machines.inactive_xml(domain)
+    disk = mx.list_disks(root)[0]
+    check(domain.name() == "Old Machine" and mx.get_memory(root)["memory"] == 768, "VMware machine imported")
+    check(disk["format"] == "qcow2" and host.image_info(disk["path"])["format"] == "qcow2",
+          "VMware disk converted to QCOW2")
+    check(disk["bus"] == "scsi" and mx.get_firmware(root)["firmware"] == "uefi", "VMware disk bus and UEFI kept")
+    check((folder / "Old Machine.vmdk").exists(), "the VMware original is untouched")
+    boot_only(conn, domain, 1)
+
+    ova_dir = WORK / "ova"
+    ova_dir.mkdir()
+    qemu_img("create", "-q", "-f", "vmdk", "-o", "subformat=streamOptimized", str(ova_dir / "disk1.vmdk"), "1G")
+    (ova_dir / "a.ovf").write_text(
+        '<?xml version="1.0"?><Envelope xmlns="http://schemas.dmtf.org/ovf/envelope/1" '
+        'xmlns:ovf="http://schemas.dmtf.org/ovf/envelope/1" '
+        'xmlns:rasd="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData">'
+        '<References><File ovf:id="f1" ovf:href="disk1.vmdk"/></References>'
+        '<DiskSection><Disk ovf:diskId="d1" ovf:fileRef="f1"/></DiskSection>'
+        '<VirtualSystem ovf:id="appliance"><Name>Appliance</Name><VirtualHardwareSection>'
+        '<Item><rasd:ResourceType>3</rasd:ResourceType><rasd:VirtualQuantity>1</rasd:VirtualQuantity></Item>'
+        '<Item><rasd:ResourceType>4</rasd:ResourceType><rasd:VirtualQuantity>384</rasd:VirtualQuantity></Item>'
+        '</VirtualHardwareSection></VirtualSystem></Envelope>')
+    with tarfile.open(ova_dir / "Appliance.ova", "w") as archive:
+        archive.add(ova_dir / "a.ovf", "a.ovf")
+        archive.add(ova_dir / "disk1.vmdk", "disk1.vmdk")
+    plan = machines.import_plan(ova_dir / "Appliance.ova")
+    machines.run_import_copies(plan, False, lambda f: None, lambda: False)
+    spec = {"name": plan["name"], "os": "other", "firmware": "bios", "memory": plan["memory"], "vcpus": plan["vcpus"],
+            "disks": machines.import_disks(plan, False), "uuid": plan["uuid"], "isos": [None]}
+    ova = machines.create_machine(conn, spec)
+    machines.cleanup_import(plan, keep_disks=True)
+    check(ova.name() == "Appliance" and mx.get_memory(machines.inactive_xml(ova))["memory"] == 384, "OVA imported")
+    check(not Path(plan["unpacked"]).exists(), "OVA scratch folder removed")
+
+    vdi = WORK / "disk.vdi"
+    qemu_img("create", "-q", "-f", "vdi", str(vdi), "1G")
+    plan = machines.import_plan(vdi)
+    check(plan["convert"][0]["format"] == "vdi", "VDI disk image recognised")
+    machines.cleanup_import(plan)
+
+    for fmt in ("vmdk", "vdi", "vhdx", "raw"):
+        target = WORK / f"export.{fmt}"
+        machines.export_disk(mx.list_disks(root)[0]["path"], str(target), fmt, lambda f: None, lambda: False)
+        check(host.image_info(target)["format"] == fmt, f"exported as {fmt}")
+    return domain
+
+
+# 7. A machine made by version 0.1 ----------------------------------------
+
+OLD_XML = """<domain type="kvm"><name>Made by 0.1</name><uuid>22222222-3333-4444-5555-666666666666</uuid>
+<metadata><sona:machine xmlns:sona="urn:sona:virtual-machines"/></metadata><memory unit="MiB">256</memory>
+<vcpu>1</vcpu><os><type arch="x86_64" machine="q35">hvm</type><boot dev="hd"/><boot dev="cdrom"/></os>
+<features><acpi/><apic/></features><clock offset="utc"/><cpu mode="host-passthrough"/>
+<devices><emulator>EMULATOR</emulator>
+<disk type="file" device="disk"><driver name="qemu" type="qcow2"/><source file="DISK"/><target dev="vda" bus="virtio"/></disk>
+<disk type="file" device="cdrom"><driver name="qemu" type="raw"/><source file="ISO"/><target dev="sda" bus="sata"/><readonly/></disk>
+<interface type="user"><model type="virtio"/></interface><input type="tablet" bus="usb"/>
+<graphics type="spice"><listen type="socket"/></graphics><video><model type="virtio"/></video>
+<sound model="ich9"><codec type="output"/><audio id="1"/></sound><audio id="1" type="spice"/>
+</devices></domain>"""
+
+
+def old_machine(conn):
+    disk = WORK / "old.qcow2"
+    qemu_img("create", "-q", "-f", "qcow2", str(disk), "1G")
+    text = (OLD_XML.replace("EMULATOR", os.path.realpath(host.find_emulator("x86_64")))
+            .replace("DISK", str(disk)).replace("ISO", str(WORK / "fake.iso")))
+    domain = conn.defineXML(text)
+    machines.keep_paths_alive(conn)
+    root = machines.inactive_xml(domain)
+    check(root.findtext("devices/emulator").startswith(str(host.links_dir())),
+          "0.1 machine: QEMU path moved to the stable link at start")
+    order = [i["key"] for i in mx.get_boot_order(root) if i["enabled"]]
+    check(order == ["disk:vda", "disk:sda"], f"0.1 machine: old boot list read as {order}")
+    check(not mx.get_other(root)["serial"], "0.1 machine: has no serial console (Text console says so)")
+    boot_only(conn, domain, 1)
+    return domain
+
+
+# 8. The window on the hidden display -----------------------------------
+
+def gtk_checks(conn, made):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Atk", "1.0")
+    from gi.repository import Atk, Gio, GLib, Gtk
+    from sonavm import app as appmod
+    from sonavm import dialogs
+    from sonavm.settings import SettingsWindow
+
+    def pump(seconds=0.3, until=None):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            while Gtk.events_pending():
+                Gtk.main_iteration_do(False)
+            if until and until():
+                return True
+            time.sleep(0.02)
+        return bool(until and until())
+
+    interactive = (Gtk.Button, Gtk.Entry, Gtk.ComboBox, Gtk.TreeView, Gtk.ListBox, Gtk.TextView,
+                   Gtk.Switch, Gtk.Scale)
+
+    def walk(widget, found):
+        found.append(widget)
+        if isinstance(widget, Gtk.Container):
+            for child in widget.get_children():
+                walk(child, found)
+        if isinstance(widget, Gtk.MenuItem) and widget.get_submenu():
+            walk(widget.get_submenu(), found)
+        return found
+
+    def nameless(container, where):
+        missing = []
+        for widget in walk(container, []):
+            if not isinstance(widget, interactive) and not isinstance(widget, Gtk.MenuItem):
+                continue
+            if isinstance(widget, Gtk.SeparatorMenuItem):
+                continue
+            if isinstance(widget, Gtk.Entry) and isinstance(widget.get_parent(), Gtk.ComboBox):
+                continue
+            if isinstance(widget, Gtk.Button) and isinstance(widget.get_parent(), (Gtk.ComboBox, Gtk.TreeView)):
+                continue
+            if isinstance(widget, Gtk.ToggleButton) and widget.get_ancestor(Gtk.ComboBox):
+                continue
+            acc = widget.get_accessible()
+            named = bool(acc.get_name())
+            if not named:
+                relations = acc.ref_relation_set()
+                named = relations.contains(Atk.RelationType.LABELLED_BY)
+            if not named:
+                missing.append(f"{type(widget).__name__}")
+        check(not missing, f"{where}: every control has a name" + (f" (missing: {missing})" if missing else ""))
+
+    def mnemonics(widgets, where):
+        letters = {}
+        for widget in widgets:
+            text = None
+            if isinstance(widget, Gtk.Label) and widget.get_use_underline():
+                text = widget.get_label()
+            elif isinstance(widget, Gtk.MenuItem):
+                text = widget.get_label() if widget.get_use_underline() else None
+            if text and "_" in text:
+                letter = text[text.index("_") + 1].lower()
+                letters.setdefault(letter, []).append(text.replace("_", ""))
+        doubles = {k: v for k, v in letters.items() if len(v) > 1}
+        check(not doubles, f"{where}: no letter key is used twice" + (f" ({doubles})" if doubles else ""))
+
+    application = Gtk.Application(application_id="org.sona.VirtualMachinesTest",
+                                  flags=Gio.ApplicationFlags.NON_UNIQUE)
+    application.register(None)
+    window = appmod.Window(application, machines.open_connection())
+    window.show_all()
+    window.usb_button.hide()
+    pump(0.5)
+    check(len(window.rows) == len(machines.managed(conn)), f"window lists {len(window.rows)} machines")
+    nameless(window, "main window")
+    bar = window.library.get_children()[0]
+    outside = [w for child in window.library.get_children()[1:] for w in walk(child, []) if isinstance(w, Gtk.Label)]
+    mnemonics(bar.get_children() + outside, "main window and menu bar")
+    for top in bar.get_children():
+        mnemonics([i for i in top.get_submenu().get_children()], f"menu {top.get_label().replace('_', '')}")
+        keys = top.get_submenu().get_children()
+        for item in keys:
+            if item.get_submenu():
+                mnemonics(item.get_submenu().get_children(), "send key menu")
+
+    # Choose the Linux machine and check that the menus follow its state.
+    linux = made["linux"]
+
+    def choose(domain):
+        window.refresh(domain.UUIDString())
+        pump(0.2)
+        return window.selected().UUIDString() == domain.UUIDString()
+    check(choose(linux), "machine chosen in the list")
+    check(window.items["start"].get_sensitive() and not window.items["pause"].get_sensitive(),
+          "menus for a powered off machine")
+
+    # Settings window: every page, names and letters, then a real save.
+    dialog = SettingsWindow(window, conn, linux)
+    pump(0.3)
+    buttons = [w for w in walk(dialog.get_action_area(), []) if isinstance(w, Gtk.Label)]
+    for index, page in enumerate(dialog.pages):
+        dialog.categories.select_row(dialog.categories.get_row_at_index(index))
+        pump(0.1)
+        check(dialog.stack.get_visible_child_name() == type(page).__name__, f"settings page {page.title} shown")
+        nameless(page.box, f"settings page {page.title}")
+        mnemonics([w for w in walk(page.box, []) if isinstance(w, Gtk.Label)] + buttons,
+                  f"settings page {page.title}")
+    dialog.categories.select_row(dialog.categories.get_row_at_index(2))
+    pump(0.1)
+    dialog.pages[2].memory.set_value(320)
+    dialog.categories.select_row(dialog.categories.get_row_at_index(7))
+    pump(0.1)
+    dialog.pages[7].clipboard.set_active(False)
+    try:
+        dialog.save()
+        root = machines.inactive_xml(linux)
+        check(mx.get_memory(root)["memory"] == 320 and not mx.get_display(root)["clipboard"],
+              "settings window saves memory and clipboard")
+    except Exception as exc:
+        check(False, f"settings window save: {exc}")
+    dialog.destroy()
+
+    for key in ("win11", "aarch64", "s390x", "old"):
+        if key in made:
+            dialog = SettingsWindow(window, conn, made[key])
+            for index in range(len(dialog.pages)):
+                dialog.categories.select_row(dialog.categories.get_row_at_index(index))
+                pump(0.05)
+            try:
+                dialog.save()
+                check(True, f"settings of {made[key].name()} open and save unchanged")
+            except Exception as exc:
+                check(False, f"settings of {made[key].name()} open and save unchanged: {exc}")
+            dialog.destroy()
+
+    for title, make in (("new machine", lambda: dialogs.NewMachineDialog(window, conn)),
+                        ("snapshots", lambda: dialogs.SnapshotsDialog(window, linux)),
+                        ("information", lambda: dialogs.InfoDialog(window, conn, linux))):
+        dlg = make()
+        pump(0.2)
+        nameless(dlg, f"{title} dialog")
+        mnemonics([w for w in walk(dlg, []) if isinstance(w, Gtk.Label)], f"{title} dialog")
+        dlg.destroy()
+
+    # A job in a thread with its progress bar.
+    from sonavm.ui import run_job
+    result, exc = run_job(window, "Test job", "Testing.", lambda progress, cancelled: (progress(0.5), 42)[1])
+    check(result == 42 and exc is None, "a long job runs in a thread and returns")
+
+    # New machine and import through their dialogs.
+    def press_ok(dlg):
+        GLib.timeout_add(400, lambda: dlg.response(Gtk.ResponseType.OK) and False)
+    dlg = dialogs.NewMachineDialog(window, conn)
+    dlg.name.set_text("Made in the window")
+    dlg.iso.set_text(str(WORK / "fake.iso"))
+    dlg.size.set_value(1)
+    dlg.os.set_active_id("windows11")
+    check(dlg.firmware.get_active_id() == "uefi-secure" and dlg.tpm.get_active(),
+          "choosing Windows 11 turns on Secure Boot and TPM")
+    press_ok(dlg)
+    made_here = dlg.run_dialog()
+    check(made_here is not None and made_here.name() == "Made in the window", "new machine made through the window")
+    vdi = WORK / "window.vdi"
+    qemu_img("create", "-q", "-f", "vdi", str(vdi), "1G")
+    dlg = dialogs.NewMachineDialog(window, conn, machines.import_plan(vdi))
+    press_ok(dlg)
+    imported = dlg.run_dialog()
+    disk = mx.list_disks(machines.inactive_xml(imported))[0] if imported else None
+    check(imported is not None and disk["format"] == "qcow2" and host.image_info(disk["path"])["format"] == "qcow2",
+          "VDI disk imported through the window and converted")
+
+    # The guest screen over SPICE, and back with Shift+F12.
+    window.refresh(linux.UUIDString())
+    pump(0.2)
+    window.open_guest()
+    check(pump(20, lambda: window.display is not None), "guest screen opened over SPICE")
+    check(window.accel not in Gtk.accel_groups_from_object(window), "no shortcuts while on the guest screen")
+    check(window.display is not None and window.display.get_property("resize-guest"), "guest resizes to the window")
+    event = Gdk_event(Gtk, window, "F12")
+    window.on_key(window, event)
+    pump(0.3)
+    check(window.stack.get_visible_child_name() == "library" and window.session is None,
+          "Shift+F12 returns to the machine list")
+    check(window.accel in Gtk.accel_groups_from_object(window), "shortcuts back on the machine list")
+
+    # The text console.
+    window.refresh(linux.UUIDString())
+    pump(0.2)
+    window.open_console()
+
+    def console_text():
+        if window.terminal is None:
+            return ""
+        try:
+            return window.terminal.get_text_format(1) or ""
+        except (AttributeError, TypeError):
+            result = window.terminal.get_text(None, None)
+            return result[0] if isinstance(result, tuple) else (result or "")
+    check(pump(20, lambda: "Connected to domain" in console_text()), "text console connected (virsh console)")
+    nameless(window.console, "text console")
+    window.on_key(window, Gdk_event(Gtk, window, "F12"))
+    pump(0.3)
+    check(window.stack.get_visible_child_name() == "library" and window.terminal is None,
+          "Shift+F12 leaves the text console")
+
+    # VNC screen.
+    root = machines.inactive_xml(linux)
+    if linux.isActive():
+        linux.destroy()
+    mx.set_display(root, {"graphics": "vnc", "video": "virtio"})
+    machines.define(conn, root)
+    window.refresh(linux.UUIDString())
+    pump(0.2)
+    window.open_guest()
+    check(pump(20, lambda: window.vnc is not None and window.vnc.is_open()), "guest screen opened over VNC")
+    window.leave_guest()
+    pump(0.3)
+    if linux.isActive():
+        linux.destroy()
+    mx.set_display(root, {"graphics": "spice", "video": "virtio"})
+    machines.define(conn, root)
+    window.destroy()
+    pump(0.3)
+    GLib.idle_add(lambda: None)
+
+
+def Gdk_event(Gtk, window, key):
+    gi_ = sys.modules["gi"]
+    gi_.require_version("Gdk", "3.0")
+    from gi.repository import Gdk
+    event = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+    event.key.keyval = getattr(Gdk, "KEY_" + key)
+    event.key.state = Gdk.ModifierType.SHIFT_MASK
+    event.key.window = window.get_window()
+    return event.key
+
+
+def main():
+    conn = prove_private()
+    made = make_machines(conn)
+    every_setting(conn, made["pc"])
+    # Devices that need things this computer does not have (a bridge, a
+    # libvirt network, a USB device) are taken out again before booting.
+    root = machines.inactive_xml(made["pc"])
+    while len(mx.list_interfaces(root)) > 1:
+        mx.remove_interface(root, 1)
+    values = mx.get_usb(root)
+    mx.set_usb(root, dict(values, hostdevs=[]))
+    machines.define(conn, root)
+    running_machine(conn, made["linux"])
+    uefi_snapshot(conn, made["win11"])
+    for key in ("i686", "aarch64", "riscv64", "ppc64le", "s390x", "pc"):
+        if key in made:
+            boot_only(conn, made[key], 2)
+    moved_paths(conn, made["uefi"])
+    firmware_change(conn, made["i686"])
+    clone_and_delete(conn, made["uefi"])
+    import_export(conn)
+    made["old"] = old_machine(conn)
+    gtk_checks(conn, made)
+    for domain in conn.listAllDomains():
+        if domain.isActive():
+            domain.destroy()
+    files = sorted(p.name for p in host.disks_dir().iterdir())
+    print(json.dumps({"disk files": len(files)}))
+    conn.close()
+    print(f"{len(FAILED)} failed" if FAILED else "All checks passed.", flush=True)
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
