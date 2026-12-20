@@ -554,6 +554,8 @@ Windows guest: the Windows drivers disc (virtio-win, from the Fedora project) ha
 
 DRIVERS_HOW_HERE
 
+Windows by itself: when you make a new Windows machine, "Install Windows by itself, with NVDA talking at the first sign-in" is on. Windows then installs with nobody at the screen, using the drivers disc, in about 20 to 40 minutes. At the first sign-in it installs the drivers and the guest agent, then downloads NVDA, installs it and starts it. If nothing talks after an hour, open the screen and press Control+Windows+Enter for Narrator. The Text console shows the last steps.
+
 Text console: in a Linux guest the serial console is ttyS0. Many systems start a login on it by themselves; otherwise run sudo systemctl enable --now serial-getty@ttyS0.service in the guest."""
 
 
