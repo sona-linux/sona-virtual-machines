@@ -269,6 +269,11 @@ class FirmwarePage(Page):
         self.enabled.connect("toggled", lambda *_: self.toggle())
         self.syncing = False
 
+    def forget_usb(self):
+        from . import usbpopup
+        usbpopup.forget(self.win.domain.UUIDString())
+        announce(self.win, "Forgotten. Every USB device will be asked about again.")
+
     def sync_check(self):
         index = selected_index(self.tree)
         self.syncing = True
@@ -817,9 +822,17 @@ class UsbPage(Page):
         self.add(self.enabled)
         self.add(note("Passing a device through needs write access to it (/dev/bus/usb). On most systems "
                       "that needs a udev rule; the machine then fails to start with a plain error."))
+        self.add(note("A USB device plugged in while this machine's screen is open is offered to it in a "
+                      "small window. Answers you chose to remember there can be forgotten here."))
+        self.buttons(button("_Forget remembered answers for plugged in devices", self.forget_usb))
         self.tree.get_selection().connect("changed", lambda *_: self.sync_check())
         self.enabled.connect("toggled", lambda *_: self.toggle())
         self.syncing = False
+
+    def forget_usb(self):
+        from . import usbpopup
+        usbpopup.forget(self.win.domain.UUIDString())
+        announce(self.win, "Forgotten. Every USB device will be asked about again.")
 
     def sync_check(self):
         index = selected_index(self.tree)

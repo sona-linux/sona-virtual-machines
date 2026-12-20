@@ -13,7 +13,7 @@ from gi.repository import Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 import libvirt  # noqa: E402
 
-from . import VERSION, dialogs, machines  # noqa: E402
+from . import VERSION, dialogs, machines, usbpopup  # noqa: E402
 from . import machinexml as mx  # noqa: E402
 from .settings import SettingsWindow  # noqa: E402
 from .ui import APP, announce, confirm, error, message, name  # noqa: E402
@@ -50,6 +50,9 @@ class Window(Gtk.ApplicationWindow):
         self.terminal = self.console_pid = None
         self.fullscreen_on = False
         self.captured = False
+        self.usb_manager = None
+        self.usb_quiet_until = 0
+        self.guest_domain = None
         self.set_default_size(860, 580)
         self.accel = Gtk.AccelGroup()
         self.add_accel_group(self.accel)
@@ -487,7 +490,20 @@ class Window(Gtk.ApplicationWindow):
         SpiceClientGtk.GtkSession.get(session).set_property("auto-clipboard", clipboard)
         GObject.Object.connect(session, "channel-new", self.new_channel)
         self.resize_guest = mx.mark_get(machines.inactive_xml(domain), "resize-guest", "yes") == "yes"
-        self.usb_button.set_visible(root.find("devices/redirdev[@type='spicevmc']") is not None)
+        redirect = root.find("devices/redirdev[@type='spicevmc']") is not None
+        self.usb_button.set_visible(redirect)
+        if redirect:
+            # A USB device plugged in while the screen is open: ask
+            # whether it goes to the machine (usbpopup), as VMware does.
+            try:
+                self.usb_manager = Spice.UsbDeviceManager.get(session)
+                # Only devices plugged in from now on are asked about: the
+                # ones already there are reported too while the list is
+                # made, in the first moments.
+                self.usb_quiet_until = GLib.get_monotonic_time() + 4_000_000
+                self.usb_manager.connect("device-added", self.on_usb_added)
+            except (GLib.Error, AttributeError, TypeError):
+                self.usb_manager = None
         self.enter_guest(domain)
         if sock:
             ok = session.connect()
@@ -531,6 +547,7 @@ class Window(Gtk.ApplicationWindow):
         announce(self, "Guest screen. Control Alt G captures the keyboard. Shift plus F12 returns to virtual machines.")
 
     def enter_guest(self, domain):
+        self.guest_domain = domain
         self.show_page("guest")
         self.set_title(f"{domain.name()} - {APP}")
 
@@ -562,6 +579,47 @@ class Window(Gtk.ApplicationWindow):
             self.leave_guest()
             if "error" in event.value_nick:
                 error(self, f"Guest screen disconnected ({event.value_nick}).")
+
+    def on_usb_added(self, manager, device):
+        if manager is not self.usb_manager or self.session is None or self.guest_domain is None:
+            return
+        if GLib.get_monotonic_time() < self.usb_quiet_until:
+            return
+        # Asked after the signal is done, not inside it.
+        GLib.idle_add(self.ask_usb, manager, device)
+
+    def ask_usb(self, manager, device):
+        if manager is not self.usb_manager or self.session is None or self.guest_domain is None:
+            return False
+        label, ident = usbpopup.describe(device)
+        machine_id, machine_name = self.guest_domain.UUIDString(), self.guest_domain.name()
+        answer = usbpopup.remembered(machine_id, ident) if ident else None
+        if answer is None:
+            answer, keep = usbpopup.ask(self, label, machine_name)
+            if keep and ident:
+                usbpopup.remember(machine_id, ident, answer)
+            self.focus_guest()
+        if answer != usbpopup.CONNECT:
+            announce(self, f"{label} stays on this computer.")
+            return False
+        try:
+            manager.can_redirect_device(device)
+        except GLib.Error as exc:
+            error(self, f"{label} can't be connected to {machine_name}: {exc.message}")
+            return False
+        manager.connect_device_async(device, None, self.on_usb_connected, (label, machine_name))
+        return False
+
+    def on_usb_connected(self, manager, result, data):
+        label, machine_name = data
+        try:
+            manager.connect_device_finish(result)
+            announce(self, f"{label} connected to {machine_name}.")
+        except GLib.Error as exc:
+            text = f"{label} could not be connected to {machine_name}: {exc.message}"
+            if any(word in exc.message.lower() for word in ("permission", "access", "denied", "acl")):
+                text += " " + usbpopup.PERMISSION_HELP
+            error(self, text)
 
     def usb_devices(self):
         if self.session is None or SpiceClientGtk is None:
@@ -656,6 +714,7 @@ class Window(Gtk.ApplicationWindow):
 
     def leave_guest(self, quiet=False):
         self.captured = False
+        self.usb_manager = None
         session, self.session = self.session, None
         if self.fullscreen_on:
             self.toggle_fullscreen()
@@ -666,8 +725,15 @@ class Window(Gtk.ApplicationWindow):
             session.disconnect()
         if self.vnc:
             vnc, self.vnc = self.vnc, None
+            # gtk-vnc crashes if a resize it planned fires after the screen
+            # is destroyed (do_desktop_resize on a freed connection): no
+            # more resizing, the capture let go, and the closed screen is
+            # destroyed a little later, after any planned resize.
+            vnc.set_allow_resize(False)
+            vnc.force_grab(False)
             vnc.close()
-            vnc.destroy()
+            vnc.hide()
+            GLib.timeout_add(3000, lambda: vnc.destroy() and False)
         self.audio = None
         self.back_to_list(quiet)
 

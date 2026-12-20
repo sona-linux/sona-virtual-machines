@@ -584,5 +584,48 @@ class Capabilities(unittest.TestCase):
         self.assertEqual(host.machines_from_capabilities(caps, "riscv64"), [])
 
 
+class UsbChoices(unittest.TestCase):
+    """The answers remembered by the USB pop-up (sonavm/usbpopup.py)."""
+
+    def test_remember_and_forget(self):
+        from sonavm import usbpopup
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sona-virtual-machines" / "usb-choices.json"
+            self.assertIsNone(usbpopup.remembered("m1", "046d:c52b", path))
+            usbpopup.remember("m1", "046d:c52b", usbpopup.CONNECT, path)
+            usbpopup.remember("m1", "0781:5581", usbpopup.KEEP, path)
+            usbpopup.remember("m2", "046d:c52b", usbpopup.KEEP, path)
+            self.assertEqual(usbpopup.remembered("m1", "046d:c52b", path), usbpopup.CONNECT)
+            self.assertEqual(usbpopup.remembered("m1", "0781:5581", path), usbpopup.KEEP)
+            self.assertEqual(usbpopup.remembered("m2", "046d:c52b", path), usbpopup.KEEP)
+            usbpopup.forget("m1", path)
+            self.assertIsNone(usbpopup.remembered("m1", "046d:c52b", path))
+            self.assertEqual(usbpopup.remembered("m2", "046d:c52b", path), usbpopup.KEEP)
+            usbpopup.forget(None, path)
+            self.assertIsNone(usbpopup.remembered("m2", "046d:c52b", path))
+
+    def test_damaged_file_asks_again(self):
+        from sonavm import usbpopup
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "usb-choices.json"
+            path.write_text("not json")
+            self.assertIsNone(usbpopup.remembered("m1", "046d:c52b", path))
+            path.write_text('{"m1": {"046d:c52b": "something else"}}')
+            self.assertIsNone(usbpopup.remembered("m1", "046d:c52b", path))
+
+    def test_describe(self):
+        from sonavm import usbpopup
+
+        class Device:
+            def get_description(self, fmt):
+                return "Logitech|USB Receiver|046d|c52b"
+        self.assertEqual(usbpopup.describe(Device()), ("Logitech USB Receiver", "046d:c52b"))
+
+        class Broken:
+            def get_description(self, fmt):
+                raise RuntimeError("no")
+        self.assertEqual(usbpopup.describe(Broken()), ("A USB device", ""))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

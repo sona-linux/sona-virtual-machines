@@ -9,6 +9,9 @@ schema), starts small machines without a system, drives every power
 action, snapshots, clone, delete, import and export, and opens the
 window on the hidden display to check that every control has a name.
 """
+import faulthandler
+import signal
+
 import json
 import os
 import subprocess
@@ -25,6 +28,10 @@ from sonavm import machinexml as mx
 FAILED = []
 BASE = Path(os.environ.get("SVM_TEST_DIR", "/nonexistent"))
 WORK = BASE / "work"
+
+
+# kill -USR1 PID prints where a stuck test is.
+faulthandler.register(signal.SIGUSR1)
 
 
 def check(ok, text):
@@ -632,6 +639,8 @@ def gtk_checks(conn, made):
     check(window.accel not in Gtk.accel_groups_from_object(window), "no shortcuts while on the guest screen")
     check(window.display is not None and window.display.get_property("resize-guest"), "guest resizes to the window")
     capture_and_release(Gtk, window, pump, "SPICE")
+    check(window.usb_manager is not None, "plugged in USB devices are watched while the SPICE screen is open")
+    usb_question(Gtk, window, pump, nameless, mnemonics, walk)
     event = Gdk_event(Gtk, window, "F12")
     window.on_key(window, event)
     pump(0.3)
@@ -734,6 +743,40 @@ def tab_circle(Gtk, dialog, pump):
     dialog.on_key(dialog, event.key)
     pump(0.05)
     check(dialog.categories.get_selected_row().get_index() == 1, "Control+Page Down goes to the next category")
+
+
+def usb_question(Gtk, window, pump, nameless, mnemonics, walk):
+    """The window that asks where a plugged in USB device goes: named,
+    with letter keys, Connect as the default, and both answers returned."""
+    from gi.repository import GLib
+    from sonavm import usbpopup
+    seen = {}
+
+    def answer(press_connect, tick):
+        for top in Gtk.Window.list_toplevels():
+            if isinstance(top, Gtk.Dialog) and top.get_title() == "USB device plugged in" and top.get_visible():
+                if not seen:
+                    nameless(top, "USB question")
+                    mnemonics([w for w in walk(top, []) if isinstance(w, Gtk.Label)], "USB question")
+                    focus = top.get_focus()
+                    seen["default"] = focus is not None and "Connect" in (focus.get_label() or "")
+                    seen["text"] = top.get_accessible().get_description() or ""
+                for widget in walk(top, []):
+                    if isinstance(widget, Gtk.CheckButton) and tick:
+                        widget.set_active(True)
+                top.response(Gtk.ResponseType.OK if press_connect else Gtk.ResponseType.CANCEL)
+                return False
+        return True
+
+    GLib.timeout_add(300, answer, True, True)
+    result = usbpopup.ask(window, "Test Maker Test Stick", "Linux test")
+    check(result == (usbpopup.CONNECT, True), f"the USB question returns connect and remember ({result})")
+    check(seen.get("default"), "Connect is where the USB question starts")
+    check("Test Stick was plugged in" in seen.get("text", ""), "the USB question says which device")
+    GLib.timeout_add(300, answer, False, False)
+    result = usbpopup.ask(window, "Test Maker Test Stick", "Linux test")
+    check(result == (usbpopup.KEEP, False), f"the USB question returns keep ({result})")
+    pump(0.2)
 
 
 def capture_and_release(Gtk, window, pump, kind):
