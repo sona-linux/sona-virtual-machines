@@ -786,14 +786,16 @@ class SoundPage(Page):
     def build(self):
         form = self.add(Form())
         self.model = form.add("Sound _card", combo(mx.SOUND_MODELS))
-        self.mic = form.check("_Microphone: the guest can record from this computer")
+        self.mic = form.check("_Microphone: the guest can record from this computer (Intel HD Audio only)")
         self.add(note("Intel HD Audio works with almost every system. The sound plays through this program's "
                       "screen window, so it is heard while the screen is open."))
+        self.model.connect("changed", lambda *_: self.mic.set_sensitive(self.model.get_active_id() in mx.HDA_MODELS))
 
     def load(self):
         values = mx.get_sound(self.root)
         set_combo(self.model, values["model"])
         self.mic.set_active(values["microphone"])
+        self.mic.set_sensitive(values["model"] in mx.HDA_MODELS)
 
     def store(self):
         mx.set_sound(self.root, {"model": self.model.get_active_id(), "microphone": self.mic.get_active()})
