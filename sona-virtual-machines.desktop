@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Sona Virtual Machines
+Comment=Create and run QEMU virtual machines with keyboard controls
+Exec=sona-virtual-machines
+Icon=computer
+Terminal=false
+Categories=System;Emulator;
+Keywords=QEMU;KVM;Mint;virtual machine;
