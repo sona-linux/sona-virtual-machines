@@ -1,5 +1,6 @@
 """Dialogs of the main window: new machine and import, snapshots,
 machine information, clone, export, delete."""
+import os
 import time
 from pathlib import Path
 
@@ -63,8 +64,10 @@ class NewMachineDialog(Gtk.Dialog):
         self.memory = form.add("_Memory in MiB", spin(256, 1048576, 256, 4096))
         self.vcpus = form.add("_Processors", spin(1, 512, 1, 2))
         self.size = None
+        self.unattended = None
         if not importing:
             self.size = form.add("Disk si_ze in GiB", spin(1, 65536, 5, 40))
+            self.build_unattended(form)
         self.windows = None
         self.os.connect("changed", lambda *_: self.os_changed())
         if importing:
@@ -83,13 +86,54 @@ class NewMachineDialog(Gtk.Dialog):
         self.os_changed()
         self.name.grab_focus()
 
+    def build_unattended(self, form):
+        from . import unattend
+        self.unattended = form.check("Install Windows by _itself, with NVDA talking at the first sign-in")
+        self.win_user = form.add("Windows _user name", Gtk.Entry(activates_default=True))
+        self.win_user.set_text(os.environ.get("USER", "") if not unattend.USER_BAD.search(
+            os.environ.get("USER", "")) else "")
+        self.win_password = form.add("Pass_word, may be empty", Gtk.Entry(activates_default=True, visibility=False))
+        self.show_password = form.check("S_how the password")
+        self.show_password.connect("toggled", lambda b: self.win_password.set_visibility(b.get_active()))
+        self.win_edition = form.add("Windows _edition", combo(unattend.EDITIONS))
+        self.win_language = form.add("Windows _language, must be on the Windows disc",
+                                     Gtk.Entry(text=unattend.host_language(), activates_default=True))
+        zone = unattend.windows_timezone(unattend.host_timezone())
+        self.unattended_note = form.add_wide(note(
+            "Windows then installs without anyone at the screen: about 20 to 40 minutes, with a few "
+            "restarts, and nothing talks until it is done. It uses the drivers disc, a local account with this "
+            f"name and password, this computer's time zone ({zone}) and the language above. At the first "
+            "sign-in NVDA is downloaded, installed and started, which needs the internet. If nothing talks "
+            "after an hour, open the screen and press Control+Windows+Enter for Narrator. The text console, "
+            "Control+T, shows the last steps.", focusable=True))
+        self.unattended_widgets = [self.unattended, self.win_user, self.win_password, self.show_password,
+                                   self.win_edition, self.win_language, self.unattended_note]
+        for widget in self.unattended_widgets:
+            label = form.get_child_at(0, form.child_get_property(widget, "top-attach"))
+            if label is not None and label is not widget:
+                self.unattended_widgets.append(label)
+        self.unattended.connect("toggled", lambda *_: self.sync_unattended())
+
+    def sync_unattended(self):
+        if self.unattended is None:
+            return
+        windows = (self.os.get_active_id() or "").startswith("windows")
+        for widget in self.unattended_widgets:
+            widget.set_visible(windows)
+        on = windows and self.unattended.get_active()
+        for widget in self.unattended_widgets[1:]:
+            widget.set_sensitive(on)
+
     def os_changed(self):
         windows = (self.os.get_active_id() or "").startswith("windows")
         self.drivers.set_visible(windows)
         self.drivers_note.set_visible(windows)
         if windows != self.windows:
             self.drivers.set_active(windows)
+            if self.unattended is not None:
+                self.unattended.set_active(windows)
             self.windows = windows
+        self.sync_unattended()
         if self.os.get_active_id() == "windows11":
             self.firmware.set_active_id("uefi-secure")
             self.tpm.set_active(True)
@@ -124,6 +168,14 @@ class NewMachineDialog(Gtk.Dialog):
         if self.plan:
             spec.update(net_model=self.plan.get("net_model"), network=self.plan.get("network", True),
                         sound=self.plan.get("sound"), uuid=self.plan["uuid"])
+        if self.unattended is not None and self.unattended.get_visible() and self.unattended.get_active():
+            from . import unattend
+            if not iso:
+                raise ValueError("Installing Windows by itself needs the Windows installer disc.")
+            spec["unattend"] = {"user": unattend.valid_user(self.win_user.get_text()),
+                                "password": self.win_password.get_text(),
+                                "edition": self.win_edition.get_active_id(),
+                                "language": unattend.valid_language(self.win_language.get_text())}
         return spec
 
     def run_dialog(self):

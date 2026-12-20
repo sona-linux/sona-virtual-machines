@@ -5,6 +5,7 @@
 """
 import json
 import os
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -14,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sonavm import host  # noqa: E402
 from sonavm import machinexml as mx  # noqa: E402
+from sonavm import unattend  # noqa: E402
 
 LOADER = {"code": "/fw/CODE.fd", "vars": "/fw/VARS.fd", "format": "raw", "smm": True}
 
@@ -667,6 +669,97 @@ class DriversDisc(unittest.TestCase):
         drives = mx.list_disks(root, "cdrom")
         self.assertEqual([d["path"] for d in drives], ["/i/win.iso", "/d/virtio-win.iso"])
         self.assertEqual(mx.list_disks(root)[0]["bus"], "sata")
+
+
+class Unattended(unittest.TestCase):
+    OPTS = {"user": "Chase", "password": "Secret pass 9!", "language": "en-US", "timezone": "Eastern Standard Time",
+            "edition": "Pro", "version": "11", "uefi": True, "drivers": True, "computer": "Windows 11 test"}
+    U = "{urn:schemas-microsoft-com:unattend}"
+
+    def test_answer_file(self):
+        text = unattend.answer_file(self.OPTS)
+        root = mx.ET.fromstring(text)
+        self.assertEqual(root.tag, self.U + "unattend")
+        self.assertNotIn("Secret pass 9!", text)
+        self.assertIn(unattend.encode_password("Secret pass 9!"), text)
+        self.assertIn("<PlainText>false</PlainText>", text)
+        texts = [node.text for node in root.iter() if node.text and node.text.strip()]
+        self.assertIn("Chase", texts)
+        self.assertIn("Windows 11 Pro", texts)
+        self.assertIn("Eastern Standard Time", texts)
+        self.assertIn("Windows-11-test", texts)
+        self.assertIn("E:\\viostor\\w11\\amd64", texts)
+        self.assertIn("D:\\NetKVM\\w11\\amd64", texts)
+        self.assertIn(unattend.GENERIC_KEYS["Pro"], texts)
+        self.assertIn("EFI", texts)
+        self.assertTrue(any("setup.ps1" in t for t in texts))
+        passes = [node.get("pass") for node in root.findall(self.U + "settings")]
+        self.assertEqual(passes, ["windowsPE", "specialize", "oobeSystem"])
+        keys = [node.get("{http://schemas.microsoft.com/WMIConfig/2002/State}keyValue")
+                for node in root.iter(self.U + "PathAndCredentials")]
+        self.assertEqual(len(keys), len(set(keys)))
+
+    def test_bios_windows10_no_drivers(self):
+        text = unattend.answer_file(dict(self.OPTS, version="10", uefi=False, drivers=False, edition="Home",
+                                         password=""))
+        self.assertIn("Windows 10 Home", text)
+        self.assertNotIn("PnpCustomizationsWinPE", text)
+        self.assertNotIn(">EFI<", text)
+        self.assertIn("<Active>true</Active>", text)
+        self.assertIn(unattend.encode_password(""), text)
+
+    def test_checks(self):
+        for bad in ("", "a/b", "Administrator", "x" * 21, "at@home", "dot."):
+            with self.assertRaises(ValueError):
+                unattend.valid_user(bad)
+        self.assertEqual(unattend.valid_user(" Chase "), "Chase")
+        with self.assertRaises(ValueError):
+            unattend.valid_language("english")
+        self.assertEqual(unattend.computer_name("My Windows 11 machine!"), "My-Windows-11-m")
+        self.assertEqual(unattend.computer_name("123"), "SONA-PC")
+        self.assertEqual(unattend.windows_timezone("America/Chicago"), "Central Standard Time")
+        self.assertEqual(unattend.windows_timezone("Mars/Olympus"), "UTC")
+        self.assertEqual(base64_text(unattend.encode_password("ab")), "abPassword")
+
+    def test_host(self):
+        old = {k: os.environ.get(k) for k in ("LC_ALL", "LC_MESSAGES", "LANG", "TZ")}
+        try:
+            for key in old:
+                os.environ.pop(key, None)
+            os.environ["LANG"] = "de_DE.UTF-8"
+            self.assertEqual(unattend.host_language(), "de-DE")
+            os.environ["LANG"] = "C.UTF-8"
+            self.assertEqual(unattend.host_language(), "en-US")
+            os.environ["TZ"] = ":Europe/Berlin"
+            self.assertEqual(unattend.host_timezone(), "Europe/Berlin")
+        finally:
+            for key, value in old.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_script(self):
+        script = unattend.setup_script()
+        self.assertIn("\r\n", script)
+        for word in ("virtio-win-guest-tools.exe", "--install-silent", "--enable-start-on-logon=True",
+                     "launcherHash", "Narrator.exe", "COM1", "nvda_nvda_v1"):
+            self.assertIn(word, script)
+        self.assertNotIn("Password", script.replace("password", ""))
+
+    def test_disc(self):
+        if not shutil.which("xorriso"):
+            self.skipTest("xorriso is not here; the integration test builds the disc")
+        with tempfile.TemporaryDirectory() as folder:
+            disc = unattend.build_disc(Path(folder, "setup.iso"), unattend.answer_file(self.OPTS))
+            self.assertEqual(host.iso_label(disc), unattend.SETUP_LABEL)
+            self.assertEqual(os.stat(disc).st_mode & 0o777, 0o600)
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), ["setup.iso"])
+
+
+def base64_text(value):
+    import base64
+    return base64.b64decode(value).decode("utf-16-le")
 
 
 class Capabilities(unittest.TestCase):

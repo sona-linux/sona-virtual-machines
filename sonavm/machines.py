@@ -153,11 +153,47 @@ def create_machine(conn, spec):
             spec["disk"] = str(disk)
             spec["disk_format"] = "qcow2"
         made += spec.pop("made", [])
-        return define(conn, mx.new_machine(spec))
+        setup_disc = None
+        if spec.get("unattend"):
+            setup_disc = make_setup_disc(spec)
+            made.append(setup_disc)
+        root = mx.new_machine(spec)
+        if setup_disc:
+            mx.mark(root, unattended="pending", setup_disc=setup_disc)
+        return define(conn, root)
     except Exception:
         for path in made:
             Path(path).unlink(missing_ok=True)
         raise
+
+
+def make_setup_disc(spec):
+    """Windows by itself: write the answer file and the first sign-in
+    script onto a small disc, add it as the last drive, and give the
+    machine VirtIO disk and network when the drivers disc is there
+    (Windows Setup loads those drivers from it by itself)."""
+    from . import unattend
+    isos = [iso for iso in spec.get("isos") or ([spec["iso"]] if spec.get("iso") else []) if iso]
+    drivers = any(host.is_virtio_win(iso) for iso in isos)
+    opts = dict(spec["unattend"], version="11" if spec.get("os") == "windows11" else "10",
+                uefi=spec.get("firmware", "bios") != "bios", drivers=drivers, computer=spec["name"],
+                timezone=unattend.windows_timezone(unattend.host_timezone()))
+    answer = unattend.answer_file(opts)
+    disc = unattend.build_disc(host.disks_dir() / f"{spec['uuid']}-setup.iso", answer)
+    spec["isos"] = isos + [disc]
+    if drivers:
+        spec["disk_bus"] = spec.get("disk_bus") or "virtio"
+        spec["net_model"] = spec.get("net_model") or "virtio"
+    spec.pop("unattend")
+    return disc
+
+
+def press_boot_key(domain):
+    """The Windows disc asks to press a key to start from it; Enter."""
+    if domain.isActive():
+        send_keys(domain, ["enter"])
+        return True
+    return False
 
 
 # Starting and keeping paths right -------------------------------------
@@ -293,6 +329,10 @@ def delete_machine(conn, domain, delete_disks):
     root = inactive_xml(domain)
     files = files_of(root)
     disks = set(mx.disk_paths(root))
+    setup = mx.mark_get(root, "setup-disc")
+    if setup and not any(setup in [d["path"] for d in mx.list_disks(inactive_xml(other), "cdrom")]
+                         for other in conn.listAllDomains() if other.UUIDString() != domain.UUIDString()):
+        files.append(setup)
     kept = [path for path in files if path in disks and used_elsewhere(conn, domain, path)]
     flags = (libvirt.VIR_DOMAIN_UNDEFINE_MANAGED_SAVE | libvirt.VIR_DOMAIN_UNDEFINE_SNAPSHOTS_METADATA |
              libvirt.VIR_DOMAIN_UNDEFINE_NVRAM | libvirt.VIR_DOMAIN_UNDEFINE_CHECKPOINTS_METADATA |

@@ -13,6 +13,7 @@ import faulthandler
 import signal
 
 import json
+import shutil
 import os
 import subprocess
 import sys
@@ -587,7 +588,86 @@ def pipewire_sound(conn):
         check(proc.poll() is not None, "private PipeWire stopped")
 
 
-# 10. The window on the hidden display ----------------------------------
+# 10. Windows by itself ------------------------------------------------------
+
+SECRET = "Hidden pw 42!"
+
+
+def extract_disc(disc, folder):
+    subprocess.run(["xorriso", "-osirrox", "on", "-indev", str(disc), "-extract", "/", str(folder)],
+                   check=True, capture_output=True)
+    for path in Path(folder).rglob("*"):
+        path.chmod(0o700 if path.is_dir() else 0o600)
+
+
+def secret_nowhere(text):
+    """The password must not be in any small file of the test world."""
+    found = []
+    for path in BASE.rglob("*"):
+        try:
+            if path.is_file() and not path.is_symlink() and path.stat().st_size < 8 * 2 ** 20:
+                if SECRET.encode() in path.read_bytes():
+                    found.append(str(path))
+        except OSError:
+            continue
+    check(not found, f"{text}: the password is in no file ({found})")
+
+
+def unattended_install(conn):
+    disc = host.drivers_disc()
+    check(disc is not None, "the drivers disc is there for the Windows test")
+    spec = {"name": "Windows by itself", "os": "windows11", "firmware": "uefi-secure", "tpm": True, "memory": 512,
+            "vcpus": 2, "size": 1, "isos": [str(WORK / "fake.iso"), disc],
+            "unattend": {"user": "Tester", "password": SECRET, "edition": "Pro", "language": "en-US"}}
+    domain = machines.create_machine(conn, spec)
+    root = machines.inactive_xml(domain)
+    drives = mx.list_disks(root, "cdrom")
+    setup = mx.mark_get(root, "setup-disc")
+    check([Path(d["path"]).name for d in drives] == ["fake.iso", "virtio-win.iso", Path(setup).name],
+          f"installer, drivers and setup disc in three drives ({[d['path'] for d in drives]})")
+    check(mx.list_disks(root)[0]["bus"] == "virtio" and mx.list_interfaces(root)[0]["model"] == "virtio",
+          "with the drivers disc the disk and network are VirtIO")
+    check(mx.mark_get(root, "unattended") == "pending", "the machine is marked for its first start")
+    check(host.iso_label(setup) == "SONA-SETUP" and os.stat(setup).st_mode & 0o777 == 0o600,
+          "the setup disc is an ISO only this person can read")
+    out = WORK / "setup-disc"
+    out.mkdir()
+    extract_disc(setup, out)
+    answer = (out / "autounattend.xml").read_text()
+    tree = mx.ET.fromstring(answer.encode())
+    check(tree.tag.endswith("unattend"), "autounattend.xml is valid XML")
+    check(">Tester<" in answer and SECRET not in answer, "the answer file has the user, not the plain password")
+    check("viostor\\w11\\amd64" in answer and "Windows 11 Pro" in answer, "it loads the VirtIO drivers for Windows 11")
+    check((out / "sona" / "setup.ps1").exists() and "nvda" in (out / "sona" / "setup.ps1").read_text().lower(),
+          "the first sign-in script is on the disc")
+    shutil.rmtree(out)
+    check(SECRET not in domain.XMLDesc(0), "the password is not in the machine's settings")
+    machines.start(conn, domain)
+    check(wait(lambda: machines.state(domain) == "Running"), "the Windows machine starts with its three discs")
+    check(machines.press_boot_key(domain), "Enter can be pressed for the boot prompt")
+    domain.destroy()
+    secret_nowhere("after making the machine")
+    machines.delete_machine(conn, domain, True)
+    check(not Path(setup).exists(), "deleting the machine deletes its setup disc")
+    # Without the drivers disc: SATA and e1000e, and no driver paths.
+    spec = {"name": "Windows by itself 2", "os": "windows", "firmware": "bios", "memory": 512, "vcpus": 1,
+            "size": 1, "isos": [str(WORK / "fake.iso")],
+            "unattend": {"user": "Tester", "password": SECRET, "edition": "Home", "language": "en-US"}}
+    domain = machines.create_machine(conn, spec)
+    root = machines.inactive_xml(domain)
+    check(mx.list_disks(root)[0]["bus"] == "sata" and mx.list_interfaces(root)[0]["model"] == "e1000e",
+          "without the drivers disc the disk and network stay SATA and e1000e")
+    out = WORK / "setup-disc-2"
+    out.mkdir()
+    extract_disc(mx.mark_get(root, "setup-disc"), out)
+    answer = (out / "autounattend.xml").read_text()
+    check("PnpCustomizationsWinPE" not in answer and "Windows 10 Home" in answer and "<Active>" in answer,
+          "Windows 10 with BIOS: no driver paths, the older disk layout")
+    shutil.rmtree(out)
+    machines.delete_machine(conn, domain, True)
+
+
+# 11. The window on the hidden display ----------------------------------
 
 def gtk_checks(conn, made):
     import gi
@@ -753,6 +833,7 @@ def gtk_checks(conn, made):
           "choosing Windows 11 turns on Secure Boot and TPM")
     check(dlg.drivers.get_visible() and dlg.drivers.get_active(), "the drivers disc is offered and on for Windows")
     host.virtio_win_path().unlink()
+    dlg.unattended.set_active(False)
     press_ok(dlg)
     made_here = dlg.run_dialog()
     check(made_here is not None and made_here.name() == "Made in the window", "new machine made through the window")
@@ -780,6 +861,33 @@ def gtk_checks(conn, made):
           "after inserting, the message says how to run virtio-win-guest-tools.exe by keyboard")
     check("virtio-win-guest-tools.exe" in dialogs.GUEST_TOOLS and "Alt+Y" in dialogs.GUEST_TOOLS,
           "Help, Guest tools says how to install the drivers by keyboard")
+
+    # Windows by itself through the window.
+    dlg = dialogs.NewMachineDialog(window, conn)
+    check(not dlg.unattended.get_visible(), "Windows by itself is not offered for Linux")
+    dlg.name.set_text("Windows from the window")
+    dlg.iso.set_text(str(WORK / "fake.iso"))
+    dlg.size.set_value(1)
+    dlg.memory.set_value(512)
+    dlg.os.set_active_id("windows11")
+    check(dlg.unattended.get_visible() and dlg.unattended.get_active(), "Windows by itself is offered and on for Windows")
+    dlg.win_user.set_text("Tester")
+    dlg.win_password.set_text(SECRET)
+    check(not dlg.win_password.get_visibility(), "the password is hidden while typed")
+    nameless(dlg, "new Windows machine dialog")
+    mnemonics([w for w in walk(dlg, []) if isinstance(w, Gtk.Label) and w.get_visible()], "new Windows machine dialog")
+    press_ok(dlg)
+    made_win = dlg.run_dialog()
+    check(made_win is not None and mx.mark_get(machines.inactive_xml(made_win), "unattended") == "pending",
+          "Windows by itself made through the window")
+    if made_win:
+        window.after_create(made_win)
+        check(wait(lambda: made_win.isActive(), 10), "it starts by itself after it is made")
+        pump(3)
+        check(window.boot_presses < 25, "and Enter is pressed for the boot prompt")
+        check(mx.mark_get(machines.inactive_xml(made_win), "unattended") == "started", "only on the first start")
+        made_win.destroy()
+        secret_nowhere("after the window made a Windows machine")
     vdi = WORK / "window.vdi"
     qemu_img("create", "-q", "-f", "vdi", str(vdi), "1G")
     dlg = dialogs.NewMachineDialog(window, conn, machines.import_plan(vdi))
@@ -989,6 +1097,7 @@ def main():
     served = serve_drivers_disc()
     drivers_disc(conn, made, served)
     pipewire_sound(conn)
+    unattended_install(conn)
     gtk_checks(conn, made)
     for domain in conn.listAllDomains():
         if domain.isActive():

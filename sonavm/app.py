@@ -384,8 +384,36 @@ class Window(Gtk.ApplicationWindow):
     def after_create(self, created):
         if created:
             self.refresh(created.UUIDString())
-            announce(self, f"{created.name()} created. Press Enter to start it.")
+            if mx.mark_get(machines.inactive_xml(created), "unattended") == "pending":
+                self.start_unattended(created)
+            else:
+                announce(self, f"{created.name()} created. Press Enter to start it.")
         self.tree.grab_focus()
+
+    def start_unattended(self, domain):
+        """Windows by itself: start the machine, and press Enter for the
+        disc's "Press any key to boot from CD or DVD" for 25 seconds."""
+        try:
+            domain = machines.start(self.conn, domain)
+            root = machines.inactive_xml(domain)
+            mx.mark(root, unattended="started")
+            machines.define(self.conn, root)
+        except (libvirt.libvirtError, OSError) as exc:
+            error(self, exc)
+            return
+        self.boot_presses = 25
+
+        def press():
+            self.boot_presses -= 1
+            try:
+                still = machines.press_boot_key(domain)
+            except libvirt.libvirtError:
+                still = False
+            return still and self.boot_presses > 0
+        GLib.timeout_add_seconds(1, press)
+        self.refresh(domain.UUIDString())
+        announce(self, f"{domain.name()} is installing Windows by itself. This takes about 20 to 40 minutes. "
+                       "NVDA starts talking at the first sign-in.")
 
     def clone(self):
         domain = self.selected()
