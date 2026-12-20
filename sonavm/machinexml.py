@@ -42,6 +42,11 @@ SOUND_MODELS = [("ich9", "Intel HD Audio, ICH9"), ("ich6", "Intel HD Audio, ICH6
                 ("ac97", "AC97"), ("sb16", "Sound Blaster 16"), ("usb", "USB audio"),
                 ("none", "None")]
 HDA_MODELS = ("ich9", "ich6", "ich7")
+LOCAL_AUDIO = ("pipewire", "pulseaudio")
+SOUND_OUTPUTS = [("local", "Straight to this computer's sound (PipeWire), lowest delay"),
+                 ("spice", "Through the screen window (SPICE)")]
+AUDIO_LATENCY_US = 20000
+AUDIO_TIMER_US = 5000
 MAX_CPU_ARCHES = ("aarch64", "armv7l", "riscv64")
 USB_CONTROLLERS = [("usb3", "USB 3"), ("usb2", "USB 2"), ("none", "None")]
 WATCHDOG_MODELS = [("none", "None"), ("i6300esb", "Intel 6300ESB"), ("itco", "Intel iTCO (Q35 only)")]
@@ -761,8 +766,9 @@ def set_display(root, values):
 
 
 def _sync_audio(root):
-    """Sound reaches this program only through SPICE. Without SPICE the
-    sound card stays, silent."""
+    """Sound through the screen window needs SPICE; without SPICE that
+    sound card stays silent. Sound straight to this computer (PipeWire
+    or PulseAudio) does not depend on the screen and is left alone."""
     dev = devices(root)
     spice = dev.find("graphics[@type='spice']") is not None
     kind = "spice" if spice else "none"
@@ -779,23 +785,66 @@ def _sync_audio(root):
 
 # Sound -----------------------------------------------------------------
 
+def _audio(root):
+    return root.find("devices/audio[@id='1']")
+
+
 def get_sound(root):
+    """MODEL is the sound card. OUTPUT is where its sound goes: "local"
+    straight into this computer's sound server (PipeWire or
+    PulseAudio, BACKEND), with the least delay and also while no
+    screen is open; or "spice" through the screen window."""
+    audio = _audio(root)
+    kind = audio.get("type") if audio is not None else "spice"
+    local = kind in LOCAL_AUDIO
+    values = {"output": "local" if local else "spice", "backend": kind if local else None}
     sound = root.find("devices/sound")
     if sound is None:
-        return {"model": "none", "microphone": False}
+        return dict(values, model="none", microphone=False)
     codec = sound.find("codec")
     model = sound.get("model", "ich9")
     microphone = codec is not None and codec.get("type") in ("duplex", "micro")
     if model not in HDA_MODELS:
         microphone = mark_get(root, "microphone", "no") == "yes"
-    return {"model": model, "microphone": microphone}
+    return dict(values, model=model, microphone=microphone)
+
+
+def set_audio_output(root, output, backend="pipewire", runtime_dir=None, stream=None):
+    """Write the machine's audio backend (libvirt <audio id="1">).
+    "local": PipeWire or PulseAudio with a small buffer (20 ms) for
+    screen readers and audio games, the microphone through the same
+    server. "spice": through the screen window."""
+    dev = devices(root)
+    old = _audio(root)
+    index = list(dev).index(old) if old is not None else len(dev)
+    if old is not None:
+        dev.remove(old)
+    if output == "local":
+        backend = backend if backend in LOCAL_AUDIO else "pipewire"
+        audio = ET.Element("audio", id="1", type=backend, timerPeriod=str(AUDIO_TIMER_US))
+        if backend == "pipewire" and runtime_dir:
+            audio.set("runtimeDir", runtime_dir)
+        if backend == "pulseaudio" and runtime_dir:
+            audio.set("serverName", f"unix:{runtime_dir}/pulse/native")
+        stream = stream or root.findtext("name") or "Virtual machine"
+        ET.SubElement(audio, "input", latency=str(AUDIO_LATENCY_US), streamName=f"{stream} microphone")
+        ET.SubElement(audio, "output", latency=str(AUDIO_LATENCY_US), streamName=stream)
+    else:
+        audio = ET.Element("audio", id="1", type="spice")
+    dev.insert(index, audio)
+    _sync_audio(root)
 
 
 def set_sound(root, values):
+    """VALUES: model, microphone, and optionally output, backend,
+    runtime_dir. Without output the machine keeps where its sound goes."""
     dev = devices(root)
     drop(dev, "sound")
     model = values.get("model", "ich9")
     mark(root, microphone="yes" if values.get("microphone") else "no")
+    if "output" in values:
+        set_audio_output(root, values["output"], values.get("backend") or "pipewire",
+                         values.get("runtime_dir"), values.get("stream"))
     if model == "none":
         return
     if model == "usb":
@@ -804,7 +853,7 @@ def set_sound(root, values):
     if model in HDA_MODELS:
         ET.SubElement(sound, "codec", type="duplex" if values.get("microphone") else "output")
     ET.SubElement(sound, "audio", id="1")
-    if dev.find("audio[@id='1']") is None:
+    if _audio(root) is None:
         ET.SubElement(dev, "audio", id="1", type="spice")
     _sync_audio(root)
 
@@ -1086,7 +1135,9 @@ def new_machine(spec):
     set_display(root, {"graphics": graphics, "video": video, "clipboard": spec.get("clipboard", True)})
     if arch != "s390x":
         set_sound(root, {"model": spec.get("sound") or ("ich9" if x86 or arch == "aarch64" else "usb"),
-                         "microphone": spec.get("microphone", False)})
+                         "microphone": spec.get("microphone", False),
+                         "output": spec.get("sound_output") or "spice",
+                         "backend": spec.get("sound_backend"), "runtime_dir": spec.get("audio_runtime_dir")})
     set_other(root, {"serial": True, "guest_agent": True, "spice_agent": graphics == "spice", "rng": True,
                      "tablet": arch != "s390x", "keyboard": not x86 and arch != "s390x",
                      "watchdog": "none"})

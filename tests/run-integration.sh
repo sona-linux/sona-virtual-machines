@@ -6,4 +6,6 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=${SVM_TEST_RESULT:-/tmp/svm-result}
 nix-build "$here" -o "$out" >/dev/null
+# A PipeWire of its own for the sound test (never the person's).
+export SVM_PIPEWIRE=${SVM_PIPEWIRE:-$(nix-build '<nixpkgs>' -A pipewire -o "$out-pipewire" 2>/dev/null)/bin}
 exec "$here/tests/private-env.sh" "$out/libexec/sona-virtual-machines/python" "$here/tests/integration.py"

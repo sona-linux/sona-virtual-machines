@@ -523,7 +523,71 @@ def drivers_disc(conn, made, served):
     machines.define(conn, root)
 
 
-# 9. The window on the hidden display -----------------------------------
+# 9. Sound straight to PipeWire ------------------------------------------
+
+def pipewire_sound(conn):
+    """A machine whose sound goes straight to PipeWire, started for real
+    against a private PipeWire whose only sink leads nowhere. The
+    person's own PipeWire is never reached: everything is in the
+    private runtime folder, and that is checked."""
+    run = os.environ["XDG_RUNTIME_DIR"]
+    root = machines.inactive_xml(conn.lookupByName("Linux test"))
+    check(mx.get_sound(root)["output"] == "spice" and machines.local_audio() is None,
+          "without a sound server new machines send sound through the screen window")
+    pw = os.environ.get("SVM_PIPEWIRE")
+    if not pw or not os.path.exists(os.path.join(pw, "pipewire")):
+        print("SKIP sound straight to PipeWire: no private PipeWire program given (SVM_PIPEWIRE)", flush=True)
+        return
+    env = dict(os.environ, PIPEWIRE_RUNTIME_DIR=run)
+    conf = Path(__file__).resolve().parent / "null-pipewire.conf"
+    proc = subprocess.Popen([os.path.join(pw, "pipewire"), "-c", str(conf)], env=env,
+                            stdout=subprocess.DEVNULL, stderr=open(BASE / "pipewire.log", "w"))
+    try:
+        check(wait(lambda: os.path.exists(os.path.join(run, "pipewire-0")), 10),
+              f"private PipeWire started in {run}")
+        if not run.startswith(str(BASE)):
+            stop("PipeWire is not private")
+        check(machines.local_audio() == ("pipewire", run), "PipeWire found, and QEMU can use it")
+        domain = machines.create_machine(conn, {"name": "Sound test", "memory": 256, "vcpus": 1, "size": 1,
+                                               "os": "linux"})
+        root = machines.inactive_xml(domain)
+        audio = root.find("devices/audio")
+        check(mx.get_sound(root)["output"] == "local" and audio.get("type") == "pipewire",
+              "a new machine sends its sound straight to PipeWire")
+        check(audio.get("runtimeDir") == run, "to the private PipeWire only")
+        check(audio.find("output").get("latency") == "20000" and audio.find("input") is not None,
+              "with a 20 ms buffer, and the microphone through the same server")
+        machines.start(conn, domain)
+        check(wait(lambda: machines.state(domain) == "Running"), "the machine starts with PipeWire sound")
+        pidfiles = [p for p in (Path(run) / "libvirt" / "qemu").rglob("*.pid") if "Sound test" in p.name]
+        qemu_env = Path(f"/proc/{pidfiles[0].read_text().strip()}/environ").read_bytes().split(b"\0") \
+            if pidfiles else []
+        check(f"PIPEWIRE_RUNTIME_DIR={run}".encode() in qemu_env, "QEMU was told the private PipeWire")
+
+        def clients():
+            out = subprocess.run([os.path.join(pw, "pw-dump")], env=env, capture_output=True, text=True).stdout
+            return out
+        check(wait(lambda: "qemu" in clients().lower(), 10), "QEMU is connected to the private PipeWire")
+        domain.destroy()
+        # Back to the screen window, and to PipeWire again, in the settings XML.
+        root = machines.inactive_xml(domain)
+        mx.set_sound(root, {"model": "ich9", "output": "spice"})
+        machines.define(conn, root)
+        check(mx.get_sound(machines.inactive_xml(domain))["output"] == "spice", "sound changed to the screen window")
+        machines.delete_machine(conn, domain, True)
+    finally:
+        try:
+            leftover = conn.lookupByName("Sound test")
+            if leftover.isActive():
+                leftover.destroy()
+        except libvirt.libvirtError:
+            pass
+        proc.terminate()
+        proc.wait(10)
+        check(proc.poll() is not None, "private PipeWire stopped")
+
+
+# 10. The window on the hidden display ----------------------------------
 
 def gtk_checks(conn, made):
     import gi
@@ -924,6 +988,7 @@ def main():
     made["old"] = old_machine(conn)
     served = serve_drivers_disc()
     drivers_disc(conn, made, served)
+    pipewire_sound(conn)
     gtk_checks(conn, made)
     for domain in conn.listAllDomains():
         if domain.isActive():

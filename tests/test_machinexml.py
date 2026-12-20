@@ -302,12 +302,48 @@ class Sound(unittest.TestCase):
     def test_models(self):
         root = machine()
         mx.set_sound(root, {"model": "ich6", "microphone": True})
-        self.assertEqual(mx.get_sound(root), {"model": "ich6", "microphone": True})
+        self.assertEqual(mx.get_sound(root), {"model": "ich6", "microphone": True, "output": "spice",
+                                              "backend": None})
         self.assertEqual(root.find("devices/sound/codec").get("type"), "duplex")
         mx.set_sound(root, {"model": "ac97", "microphone": False})
-        self.assertEqual(mx.get_sound(root), {"model": "ac97", "microphone": False})
+        self.assertEqual(mx.get_sound(root)["model"], "ac97")
+        self.assertFalse(mx.get_sound(root)["microphone"])
         mx.set_sound(root, {"model": "none"})
         self.assertIsNone(root.find("devices/sound"))
+
+    def test_output(self):
+        root = machine()
+        self.assertEqual(mx.get_sound(root)["output"], "spice")
+        mx.set_sound(root, {"model": "ich9", "microphone": True, "output": "local", "backend": "pipewire",
+                            "runtime_dir": "/run/user/1000"})
+        audio = root.find("devices/audio")
+        self.assertEqual(len(root.findall("devices/audio")), 1)
+        self.assertEqual((audio.get("type"), audio.get("runtimeDir"), audio.get("timerPeriod")),
+                         ("pipewire", "/run/user/1000", "5000"))
+        self.assertEqual(audio.find("output").get("latency"), "20000")
+        self.assertEqual(audio.find("output").get("streamName"), "Test")
+        self.assertEqual(audio.find("input").get("streamName"), "Test microphone")
+        values = mx.get_sound(root)
+        self.assertEqual((values["output"], values["backend"], values["microphone"]), ("local", "pipewire", True))
+        self.assertEqual(root.find("devices/sound/audio").get("id"), "1")
+        # Without SPICE the local sound stays; the screen does not matter.
+        mx.set_display(root, {"graphics": "vnc", "video": "virtio"})
+        self.assertEqual(root.find("devices/audio").get("type"), "pipewire")
+        # Changing only the card keeps where the sound goes.
+        mx.set_sound(root, {"model": "ich6"})
+        self.assertEqual(mx.get_sound(root)["output"], "local")
+        mx.set_sound(root, {"model": "ich9", "output": "local", "backend": "pulseaudio", "runtime_dir": "/r"})
+        self.assertEqual(root.find("devices/audio").get("serverName"), "unix:/r/pulse/native")
+        mx.set_display(root, {"graphics": "spice", "video": "virtio"})
+        mx.set_sound(root, {"model": "ich9", "output": "spice"})
+        self.assertEqual(root.find("devices/audio").get("type"), "spice")
+        self.assertIsNone(root.find("devices/audio/output"))
+
+    def test_new_machine_output(self):
+        root = machine(sound_output="local", sound_backend="pipewire", audio_runtime_dir="/run/user/5")
+        self.assertEqual(mx.get_sound(root)["output"], "local")
+        self.assertEqual(root.find("devices/audio").get("runtimeDir"), "/run/user/5")
+        self.assertEqual(mx.get_sound(machine())["output"], "spice")
 
 
 class Usb(unittest.TestCase):

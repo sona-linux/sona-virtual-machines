@@ -62,9 +62,10 @@ xvfb=$!
 # private folder. Only this test can have such a process. libvirt starts
 # QEMU with a cleaned environment, so QEMU is known by its command line.
 ours() {
-  [ -r "/proc/$1/environ" ] || return 1
-  tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | grep -qx "XDG_RUNTIME_DIR=$base/run" && return 0
-  tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | grep -q "^$base/\|=$base/\|,$base/\|path=$base/\|$base/run" && return 0
+  # The session bus belongs to dbus-run-session, which stops it itself.
+  [ "$(awk '{print $4}' "/proc/$1/stat" 2>/dev/null)" = "$PPID" ] && return 1
+  { tr '\0' '\n' < "/proc/$1/environ" | grep -qx "XDG_RUNTIME_DIR=$base/run"; } 2>/dev/null && return 0
+  { tr '\0' '\n' < "/proc/$1/cmdline" | grep -q "$base/"; } 2>/dev/null && return 0
   return 1
 }
 cleanup() {

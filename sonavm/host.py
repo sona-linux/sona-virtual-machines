@@ -335,6 +335,41 @@ def make_nvram(template, target):
                    check=True, capture_output=True, text=True)
 
 
+# Sound -----------------------------------------------------------------
+
+def sound_server(runtime=None):
+    """pipewire or pulseaudio when that sound server runs for this
+    person (its socket is in XDG_RUNTIME_DIR), else None."""
+    runtime = runtime or os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        return None
+    if os.path.exists(os.path.join(runtime, "pipewire-0")):
+        return "pipewire"
+    if os.path.exists(os.path.join(runtime, "pulse", "native")):
+        return "pulseaudio"
+    return None
+
+
+_AUDIO_DRIVERS = {}
+
+
+def qemu_audio_drivers(emulator):
+    """The audio drivers QEMU was built with (qemu -audiodev help)."""
+    if not emulator:
+        return set()
+    real = os.path.realpath(emulator)
+    if real not in _AUDIO_DRIVERS:
+        env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+        try:
+            out = subprocess.run([real, "-audiodev", "help"], capture_output=True, text=True, timeout=20,
+                                 env=env).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        names = out.split(":", 1)[1].split() if ":" in out else []
+        _AUDIO_DRIVERS[real] = set(names)
+    return _AUDIO_DRIVERS[real]
+
+
 # The Windows drivers disc ---------------------------------------------
 
 VIRTIO_WIN_URL = ("https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/"

@@ -795,19 +795,41 @@ class SoundPage(Page):
     def build(self):
         form = self.add(Form())
         self.model = form.add("Sound _card", combo(mx.SOUND_MODELS))
+        self.output = form.add("Where the sound _plays", Gtk.ComboBoxText())
         self.mic = form.check("_Microphone: the guest can record from this computer (Intel HD Audio only)")
-        self.add(note("Intel HD Audio works with almost every system. The sound plays through this program's "
-                      "screen window, so it is heard while the screen is open."))
+        self.add(note("Straight to this computer's sound has the least delay, for a screen reader and audio "
+                      "games in the guest, and is heard also while the screen is closed. Through the screen "
+                      "window, the sound is heard only while the guest screen is open. Intel HD Audio works "
+                      "with almost every system."))
         self.model.connect("changed", lambda *_: self.mic.set_sensitive(self.model.get_active_id() in mx.HDA_MODELS))
 
     def load(self):
         values = mx.get_sound(self.root)
+        arch = mx.get_processor(self.root)["arch"]
+        self.local = machines.local_audio(arch)
+        backend = values["backend"] or (self.local[0] if self.local else "pipewire")
+        name_ = "PipeWire" if backend == "pipewire" else "PulseAudio"
+        text = f"Straight to this computer's sound ({name_}), lowest delay"
+        if not self.local and values["output"] != "local":
+            text += ", no sound server found now"
+        self.output.remove_all()
+        self.output.append("local", text)
+        self.output.append("spice", mx.label(mx.SOUND_OUTPUTS, "spice"))
+        self.output.set_active_id(values["output"])
+        self.loaded = values
         set_combo(self.model, values["model"])
         self.mic.set_active(values["microphone"])
         self.mic.set_sensitive(values["model"] in mx.HDA_MODELS)
 
     def store(self):
-        mx.set_sound(self.root, {"model": self.model.get_active_id(), "microphone": self.mic.get_active()})
+        values = {"model": self.model.get_active_id(), "microphone": self.mic.get_active()}
+        output = self.output.get_active_id()
+        # A machine keeps where its sound goes unless that was changed here.
+        if output != self.loaded["output"]:
+            backend, runtime = self.local or ("pipewire", None)
+            values.update(output=output, backend=backend,
+                          runtime_dir=runtime or os.environ.get("XDG_RUNTIME_DIR"))
+        mx.set_sound(self.root, values)
 
 
 # USB -------------------------------------------------------------------

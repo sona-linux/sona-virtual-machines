@@ -95,6 +95,23 @@ def needs_uefi(arch):
     return arch in ("aarch64", "armv7l")
 
 
+# Sound -----------------------------------------------------------------
+
+def local_audio(arch="x86_64"):
+    """(backend, runtime folder) for sound straight to this computer's
+    sound server, or None when there is no server QEMU can use."""
+    server = host.sound_server()
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not server or not runtime:
+        return None
+    drivers = host.qemu_audio_drivers(host.find_emulator(arch))
+    if server == "pipewire" and "pipewire" in drivers:
+        return "pipewire", runtime
+    if "pa" in drivers and os.path.exists(os.path.join(runtime, "pulse", "native")):
+        return "pulseaudio", runtime
+    return None
+
+
 # New machines ----------------------------------------------------------
 
 def create_machine(conn, spec):
@@ -112,6 +129,10 @@ def create_machine(conn, spec):
         raise ValueError(f"QEMU for {arch} is not installed.")
     spec["emulator"] = emulator
     spec["virt_type"] = "kvm" if host.kvm_possible(arch) else "qemu"
+    if "sound_output" not in spec:
+        local = local_audio(arch)
+        if local:
+            spec.update(sound_output="local", sound_backend=local[0], audio_runtime_dir=local[1])
     if needs_uefi(arch) and spec.get("firmware", "bios") == "bios":
         spec["firmware"] = "uefi"
     for iso in spec.get("isos") or ([spec["iso"]] if spec.get("iso") else []):
