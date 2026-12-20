@@ -1,0 +1,748 @@
+"""The main window: the machine list with its menus, the guest screen
+(SPICE or VNC) and the text console (the guest's serial console)."""
+import os
+import signal
+import socket
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
+
+import libvirt  # noqa: E402
+
+from . import VERSION, dialogs, machines  # noqa: E402
+from . import machinexml as mx  # noqa: E402
+from .settings import SettingsWindow  # noqa: E402
+from .ui import APP, announce, confirm, error, message, name  # noqa: E402
+
+try:
+    gi.require_version("SpiceClientGLib", "2.0")
+    gi.require_version("SpiceClientGtk", "3.0")
+    from gi.repository import SpiceClientGLib as Spice, SpiceClientGtk  # noqa: E402
+except (ValueError, ImportError):
+    Spice = SpiceClientGtk = None
+try:
+    gi.require_version("GtkVnc", "2.0")
+    from gi.repository import GtkVnc  # noqa: E402
+except (ValueError, ImportError):
+    GtkVnc = None
+try:
+    gi.require_version("Vte", "2.91")
+    from gi.repository import Vte  # noqa: E402
+except (ValueError, ImportError):
+    Vte = None
+
+CTRL = Gdk.ModifierType.CONTROL_MASK
+SHIFT = Gdk.ModifierType.SHIFT_MASK
+ALT = Gdk.ModifierType.MOD1_MASK
+ACTIVE = ("Running", "Paused", "Shutting down", "Suspended")
+STARTABLE = ("Powered off", "Saved", "Crashed")
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app, conn):
+        super().__init__(application=app, title=APP)
+        self.conn = conn
+        self.session = self.display = self.audio = self.vnc = self.vnc_socket = None
+        self.terminal = self.console_pid = None
+        self.fullscreen_on = False
+        self.set_default_size(860, 580)
+        self.accel = Gtk.AccelGroup()
+        self.add_accel_group(self.accel)
+        self.stack = Gtk.Stack()
+        self.add(self.stack)
+        self.items = {}
+
+        self.library = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.stack.add_named(self.library, "library")
+        self.library.pack_start(self.build_menus(), False, False, 0)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        inner.set_border_width(12)
+        self.library.pack_start(inner, True, True, 0)
+        self.rows = Gtk.ListStore(str, str, str)
+        self.tree = Gtk.TreeView(model=self.rows)
+        name(self.tree, "Virtual machines")
+        for index, title in enumerate(("Machine", "Status")):
+            self.tree.append_column(Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=index))
+        scroll = Gtk.ScrolledWindow()
+        scroll.add(self.tree)
+        inner.pack_start(scroll, True, True, 0)
+        actions = Gtk.Box(spacing=6)
+        inner.pack_start(actions, False, False, 0)
+        self.open_button = self.button("_Start", self.open_guest)
+        self.console_button = self.button("Text _console", self.open_console)
+        self.stop_button = self.button("Shut _down", self.shutdown)
+        self.edit_button = self.button("S_ettings", self.settings)
+        for item in (self.open_button, self.console_button, self.stop_button, self.edit_button,
+                     self.button("_New", self.new_machine)):
+            actions.add(item)
+        self.tree.get_selection().connect("changed", lambda *_: self.update_sensitivity())
+        self.tree.connect("row-activated", lambda *_: self.open_guest())
+        inner.add(Gtk.Label(label="Press Enter to start a machine or open its screen. On the guest screen, "
+                                  "Shift+F12 returns here. F1 lists the keys.", xalign=0, wrap=True))
+
+        self.guest = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.stack.add_named(self.guest, "guest")
+        self.guest_bar = Gtk.Box(spacing=6)
+        # No mnemonics here: Alt with a letter belongs to the guest.
+        self.guest_bar.add(self.plain_button("Return to machines (Shift+F12)", self.leave_guest))
+        self.guest_bar.add(self.plain_button("Full screen (Shift+F11)", self.toggle_fullscreen))
+        keys = Gtk.MenuButton(label="Send key")
+        keys.set_popup(self.send_key_menu())
+        self.guest_bar.add(keys)
+        self.usb_button = self.plain_button("USB devices", self.usb_devices)
+        self.guest_bar.add(self.usb_button)
+        self.guest.pack_start(self.guest_bar, False, False, 0)
+
+        self.console = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.stack.add_named(self.console, "console")
+        self.console.pack_start(self.plain_button("Return to machines (Shift+F12)", self.leave_console),
+                                False, False, 0)
+
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", self.on_destroy)
+        self.refresh()
+        self.tree.grab_focus()
+        self.timer = GLib.timeout_add_seconds(2, self.poll)
+
+    # Building ----------------------------------------------------------
+
+    def button(self, label, action):
+        item = Gtk.Button.new_with_mnemonic(label)
+        item.connect("clicked", lambda *_: action())
+        return item
+
+    def plain_button(self, label, action):
+        item = Gtk.Button(label=label)
+        item.connect("clicked", lambda *_: action())
+        return item
+
+    def menu_item(self, menu, label, action, key=None, mods=0, item_id=None):
+        item = Gtk.MenuItem.new_with_mnemonic(label)
+        item.connect("activate", lambda *_: action())
+        if key:
+            item.add_accelerator("activate", self.accel, key, mods, Gtk.AccelFlags.VISIBLE)
+        menu.append(item)
+        if item_id:
+            self.items[item_id] = item
+        return item
+
+    def build_menus(self):
+        bar = Gtk.MenuBar()
+        name(bar, "Menu bar")
+
+        def top(label):
+            item = Gtk.MenuItem.new_with_mnemonic(label)
+            menu = Gtk.Menu()
+            menu.set_accel_group(self.accel)
+            item.set_submenu(menu)
+            bar.append(item)
+            return menu
+
+        sep = Gtk.SeparatorMenuItem
+        file_menu = top("_File")
+        self.menu_item(file_menu, "_New machine", self.new_machine, Gdk.KEY_n, CTRL)
+        self.menu_item(file_menu, "_Import a machine or disk", self.import_machine, Gdk.KEY_N, CTRL | SHIFT)
+        file_menu.append(sep())
+        self.menu_item(file_menu, "_Quit", self.close, Gdk.KEY_q, CTRL)
+
+        m = top("_Machine")
+        self.menu_item(m, "_Start", self.start, Gdk.KEY_r, CTRL, "start")
+        self.menu_item(m, "_Open screen", self.open_guest, Gdk.KEY_o, CTRL, "screen")
+        self.menu_item(m, "_Text console", self.open_console, Gdk.KEY_t, CTRL, "console")
+        m.append(sep())
+        self.menu_item(m, "_Pause", lambda: self.power("pause"), Gdk.KEY_p, CTRL, "pause")
+        self.menu_item(m, "Res_ume", lambda: self.power("resume"), Gdk.KEY_P, CTRL | SHIFT, "resume")
+        self.menu_item(m, "Shut _down", self.shutdown, Gdk.KEY_D, CTRL | SHIFT, "shutdown")
+        self.menu_item(m, "Re_boot", lambda: self.power("reboot"), Gdk.KEY_R, CTRL | SHIFT, "reboot")
+        self.menu_item(m, "R_eset", lambda: self.power("reset"), None, 0, "reset")
+        self.menu_item(m, "_Force off", lambda: self.power("destroy"), Gdk.KEY_F, CTRL | SHIFT, "destroy")
+        self.menu_item(m, "Save _and stop", lambda: self.power("save"), Gdk.KEY_S, CTRL | SHIFT, "save")
+        self.menu_item(m, "Discard sa_ved state", lambda: self.power("discard"), None, 0, "discard")
+        keys = Gtk.MenuItem.new_with_mnemonic("Send _key")
+        keys.set_submenu(self.send_key_menu())
+        m.append(keys)
+        self.items["keys"] = keys
+        m.append(sep())
+        self.menu_item(m, "Settin_gs", self.settings, Gdk.KEY_Return, ALT, "settings")
+        self.menu_item(m, "_Machine information", self.information, Gdk.KEY_i, CTRL, "info")
+        m.append(sep())
+        self.menu_item(m, "_Clone", self.clone, None, 0, "clone")
+        self.menu_item(m, "_Rename", self.rename, Gdk.KEY_F2, 0, "rename")
+        self.menu_item(m, "E_xport disk", self.export, None, 0, "export")
+        auto = Gtk.CheckMenuItem.new_with_mnemonic("Start automatically _when the service starts")
+        self.autostart_handler = auto.connect("toggled", lambda *_: self.toggle_autostart())
+        m.append(auto)
+        self.items["autostart"] = auto
+        m.append(sep())
+        self.menu_item(m, "De_lete", self.delete, Gdk.KEY_Delete, 0, "delete")
+
+        s = top("Sna_pshots")
+        self.menu_item(s, "_Take snapshot", self.take_snapshot, Gdk.KEY_T, CTRL | SHIFT, "snap")
+        self.menu_item(s, "_Snapshots", self.snapshots, Gdk.KEY_H, CTRL | SHIFT, "snaps")
+
+        h = top("_Help")
+        self.menu_item(h, "_Keyboard shortcuts", lambda: dialogs.shortcuts(self), Gdk.KEY_F1, 0)
+        self.menu_item(h, "_Guest tools", lambda: dialogs.guest_tools(self))
+        self.menu_item(h, "_About", self.about)
+        return bar
+
+    def send_key_menu(self):
+        menu = Gtk.Menu()
+        for label, keys in machines.SEND_KEYS:
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", lambda _, keys=keys, label=label: self.send_keys(keys, label))
+            menu.append(item)
+        menu.show_all()
+        return menu
+
+    # The list ----------------------------------------------------------
+
+    def selected(self):
+        model, it = self.tree.get_selection().get_selected()
+        if it is None:
+            return None
+        try:
+            return self.conn.lookupByUUIDString(model[it][2])
+        except libvirt.libvirtError:
+            return None
+
+    def selected_state(self):
+        model, it = self.tree.get_selection().get_selected()
+        return model[it][1] if it is not None else ""
+
+    def refresh(self, select=None):
+        model, it = self.tree.get_selection().get_selected()
+        previous = select or (model[it][2] if it is not None else None)
+        entries = []
+        for domain in machines.managed(self.conn):
+            try:
+                entries.append((domain.name(), machines.state(domain), domain.UUIDString()))
+            except libvirt.libvirtError:
+                continue
+        entries.sort(key=lambda row: row[0].casefold())
+        if entries != [tuple(row) for row in self.rows]:
+            if [row[2] for row in entries] == [row[2] for row in self.rows]:
+                for row, entry in zip(self.rows, entries):
+                    if tuple(row) != entry:
+                        row[0], row[1] = entry[0], entry[1]
+            else:
+                self.rows.clear()
+                for entry in entries:
+                    self.rows.append(entry)
+        if entries:
+            index = next((i for i, row in enumerate(entries) if row[2] == previous), 0)
+            cursor, _ = self.tree.get_cursor()
+            path = Gtk.TreePath.new_from_indices([index])
+            if cursor is None or cursor.compare(path) != 0:
+                self.tree.set_cursor(path)
+        self.update_sensitivity()
+
+    def poll(self):
+        if self.stack.get_visible_child_name() != "library":
+            return True
+        try:
+            self.refresh()
+        except libvirt.libvirtError as exc:
+            error(self, exc)
+            return False
+        return True
+
+    def update_sensitivity(self):
+        state = self.selected_state()
+        have = bool(state)
+        self.open_button.set_label("_Open screen" if state in ACTIVE else "_Start")
+        self.open_button.set_sensitive(have)
+        self.console_button.set_sensitive(have)
+        self.stop_button.set_sensitive(state == "Running")
+        self.edit_button.set_sensitive(have)
+        rules = {"start": state in STARTABLE, "screen": have, "console": have,
+                 "pause": state == "Running", "resume": state in ("Paused", "Suspended"),
+                 "shutdown": state == "Running", "reboot": state == "Running",
+                 "reset": state in ("Running", "Paused"), "destroy": state in ACTIVE,
+                 "save": state in ("Running", "Paused"), "discard": state == "Saved",
+                 "keys": state == "Running", "settings": have, "info": have,
+                 "clone": state in ("Powered off", "Crashed"), "rename": state in ("Powered off", "Saved", "Crashed"),
+                 "export": state in ("Powered off", "Saved", "Crashed"), "autostart": have,
+                 "delete": state in ("Powered off", "Saved", "Crashed"), "snap": have, "snaps": have}
+        for key, on in rules.items():
+            if key in self.items:
+                self.items[key].set_sensitive(on)
+        domain = self.selected() if have else None
+        auto = self.items["autostart"]
+        auto.handler_block(self.autostart_handler)
+        try:
+            auto.set_active(bool(domain and domain.autostart()))
+        except libvirt.libvirtError:
+            auto.set_active(False)
+        auto.handler_unblock(self.autostart_handler)
+
+    # Actions -------------------------------------------------------------
+
+    def act(self, what, func, *args):
+        """Run FUNC on the selected machine and turn errors into dialogs."""
+        domain = self.selected()
+        if domain is None:
+            return None
+        try:
+            return func(domain, *args)
+        except (libvirt.libvirtError, ValueError, OSError) as exc:
+            error(self, exc)
+        finally:
+            self.refresh()
+        return None
+
+    def start(self):
+        def go(domain):
+            if domain.isActive():
+                return
+            saved = domain.hasManagedSaveImage(0)
+            machines.start(self.conn, domain)
+            announce(self, f"{domain.name()} " + ("restored" if saved else "started"))
+        self.act("start", go)
+
+    def power(self, what):
+        def go(domain):
+            label = domain.name()
+            if what == "pause":
+                domain.suspend()
+                announce(self, f"{label} paused")
+            elif what == "resume":
+                if domain.state()[0] == libvirt.VIR_DOMAIN_PMSUSPENDED:
+                    domain.pMWakeup(0)
+                else:
+                    domain.resume()
+                announce(self, f"{label} resumed")
+            elif what == "reboot":
+                domain.reboot(0)
+                announce(self, f"Reboot of {label} requested")
+            elif what == "reset":
+                if confirm(self, f"Reset {label}?", "_Reset", "Like pressing the reset button: unsaved work "
+                                                              "in the machine is lost."):
+                    domain.reset(0)
+                    announce(self, f"{label} reset")
+            elif what == "destroy":
+                if confirm(self, f"Force {label} off?", "_Force off", "Like pulling the plug: unsaved work in "
+                                                                      "the machine is lost."):
+                    domain.destroy()
+                    announce(self, f"{label} forced off")
+            elif what == "save":
+                announce(self, f"Saving {label}")
+                domain.managedSave(0)
+                announce(self, f"{label} saved and stopped. Start restores it.")
+            elif what == "discard":
+                if confirm(self, f"Discard the saved state of {label}?", "_Discard",
+                           "The next start is a fresh boot. Unsaved work in the saved machine is lost."):
+                    domain.managedSaveRemove(0)
+                    announce(self, "Saved state discarded")
+        self.act(what, go)
+
+    def shutdown(self):
+        def go(domain):
+            if domain.isActive():
+                domain.shutdown()
+                announce(self, f"Shut down of {domain.name()} requested")
+        self.act("shutdown", go)
+
+    def send_keys(self, keys, label):
+        def go(domain):
+            machines.send_keys(domain, keys)
+            announce(self, f"Sent {label}")
+        self.act("keys", go)
+
+    def settings(self):
+        domain = self.selected()
+        if domain is None:
+            return
+        saved = SettingsWindow(self, self.conn, domain).run_settings()
+        self.refresh(saved.UUIDString() if saved else None)
+        self.tree.grab_focus()
+
+    def information(self):
+        domain = self.selected()
+        if domain:
+            dialogs.InfoDialog(self, self.conn, domain).run_dialog()
+
+    def new_machine(self):
+        created = dialogs.NewMachineDialog(self, self.conn).run_dialog()
+        self.after_create(created)
+
+    def import_machine(self):
+        self.after_create(dialogs.import_machine(self, self.conn))
+
+    def after_create(self, created):
+        if created:
+            self.refresh(created.UUIDString())
+            announce(self, f"{created.name()} created. Press Enter to start it.")
+        self.tree.grab_focus()
+
+    def clone(self):
+        domain = self.selected()
+        if domain:
+            copy = dialogs.clone(self, self.conn, domain)
+            if copy:
+                self.refresh(copy.UUIDString())
+                announce(self, f"{copy.name()} cloned")
+
+    def rename(self):
+        domain = self.selected()
+        if domain and dialogs.rename(self, domain):
+            self.refresh(domain.UUIDString())
+            announce(self, f"Renamed to {domain.name()}")
+
+    def export(self):
+        domain = self.selected()
+        if domain:
+            dialogs.export_disk(self, domain)
+
+    def delete(self):
+        domain = self.selected()
+        if domain:
+            label = domain.name()
+            if dialogs.delete(self, self.conn, domain):
+                announce(self, f"{label} deleted")
+            self.refresh()
+            self.tree.grab_focus()
+
+    def toggle_autostart(self):
+        on = self.items["autostart"].get_active()
+
+        def go(domain):
+            domain.setAutostart(int(on))
+            announce(self, "Starts automatically" if on else "Does not start automatically")
+        self.act("autostart", go)
+
+    def take_snapshot(self):
+        domain = self.selected()
+        if domain:
+            dialogs.take_snapshot(self, domain)
+
+    def snapshots(self):
+        domain = self.selected()
+        if domain:
+            dialog = dialogs.SnapshotsDialog(self, domain)
+            dialog.run()
+            dialog.destroy()
+            self.refresh()
+
+    def about(self):
+        dialog = Gtk.AboutDialog(transient_for=self, modal=True, program_name=APP, version=VERSION,
+                                 comments="QEMU and KVM virtual machines, by keyboard and screen reader.")
+        dialog.run()
+        dialog.destroy()
+
+    # The guest screen ----------------------------------------------------
+
+    def show_page(self, page):
+        """Only the machine list has keyboard shortcuts. On the guest
+        screen and in the console every key belongs to the guest."""
+        self.stack.set_visible_child_name(page)
+        if page == "library":
+            if self.accel not in Gtk.accel_groups_from_object(self):
+                self.add_accel_group(self.accel)
+        elif self.accel in Gtk.accel_groups_from_object(self):
+            self.remove_accel_group(self.accel)
+
+    def open_guest(self):
+        domain = self.selected()
+        if domain is None:
+            return
+        try:
+            if not domain.isActive():
+                saved = domain.hasManagedSaveImage(0)
+                domain = machines.start(self.conn, domain)
+                announce(self, f"{domain.name()} " + ("restored" if saved else "started"))
+            root = machines.live_xml(domain)
+            graphics = root.find("devices/graphics")
+            if graphics is None:
+                self.refresh()
+                message(self, "This machine has no screen. Use the text console, Control+T, or choose a screen "
+                              "in Settings, Display.")
+                return
+            if graphics.get("type") == "vnc":
+                self.open_vnc(domain, graphics)
+            else:
+                self.open_spice(domain, root, graphics)
+        except (libvirt.libvirtError, ValueError, OSError, GLib.Error) as exc:
+            self.leave_guest(quiet=True)
+            error(self, exc)
+
+    def open_spice(self, domain, root, graphics):
+        if Spice is None:
+            raise ValueError("The SPICE viewer is not installed.")
+        session = Spice.Session()
+        self.session = session
+        listen = graphics.find("listen")
+        sock = listen.get("socket") if listen is not None else None
+        if sock:
+            session.set_property("unix-path", sock)
+        clipboard = mx.get_display(root)["clipboard"]
+        SpiceClientGtk.GtkSession.get(session).set_property("auto-clipboard", clipboard)
+        GObject.Object.connect(session, "channel-new", self.new_channel)
+        self.resize_guest = mx.mark_get(machines.inactive_xml(domain), "resize-guest", "yes") == "yes"
+        self.usb_button.set_visible(root.find("devices/redirdev[@type='spicevmc']") is not None)
+        self.enter_guest(domain)
+        if sock:
+            ok = session.connect()
+        else:
+            ok = session.open_fd(domain.openGraphicsFD(0, libvirt.VIR_DOMAIN_OPEN_GRAPHICS_SKIPAUTH))
+        if not ok:
+            raise ValueError("Could not connect to the guest screen.")
+
+    def open_vnc(self, domain, graphics):
+        if GtkVnc is None:
+            raise ValueError("The VNC viewer is not installed.")
+        listen = graphics.find("listen")
+        sock_path = listen.get("socket") if listen is not None else None
+        vnc = GtkVnc.Display()
+        self.vnc = vnc
+        if sock_path:
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.connect(sock_path)
+            self.vnc_socket = conn
+            fd = conn.fileno()
+        else:
+            fd = domain.openGraphicsFD(0, libvirt.VIR_DOMAIN_OPEN_GRAPHICS_SKIPAUTH)
+        resize = mx.mark_get(machines.inactive_xml(domain), "resize-guest", "yes") == "yes"
+        vnc.set_scaling(True)
+        vnc.set_allow_resize(resize)
+        vnc.set_keyboard_grab(True)
+        vnc.connect("vnc-disconnected", lambda *_: self.leave_guest())
+        name(vnc, "Guest screen. Shift+F12 returns to the machine list.")
+        self.usb_button.set_visible(False)
+        self.enter_guest(domain)
+        self.guest.pack_end(vnc, True, True, 0)
+        vnc.show()
+        vnc.open_fd(fd)
+        vnc.grab_focus()
+        announce(self, "Guest screen. Shift plus F12 returns to virtual machines.")
+
+    def enter_guest(self, domain):
+        self.show_page("guest")
+        self.set_title(f"{domain.name()} - {APP}")
+
+    def new_channel(self, session, channel):
+        if session != self.session:
+            return
+        if isinstance(channel, Spice.MainChannel):
+            GObject.Object.connect(channel, "channel-event", self.channel_event, session)
+        elif isinstance(channel, Spice.DisplayChannel) and self.display is None:
+            self.display = SpiceClientGtk.Display.new(session, channel.get_property("channel-id"))
+            name(self.display, "Guest screen. Shift+F12 returns to the machine list.")
+            self.display.set_property("scaling", True)
+            self.display.set_property("resize-guest", self.resize_guest)
+            self.guest.pack_end(self.display, True, True, 0)
+            self.display.show()
+            self.display.grab_focus()
+            announce(self, "Guest screen. Shift plus F12 returns to virtual machines.")
+        elif isinstance(channel, Spice.PlaybackChannel):
+            self.audio = Spice.Audio.get(session, None)
+
+    def channel_event(self, channel, event, session):
+        if session != self.session or event == Spice.ChannelEvent.OPENED:
+            return
+        if event == Spice.ChannelEvent.CLOSED or "error" in event.value_nick:
+            self.leave_guest()
+            if "error" in event.value_nick:
+                error(self, f"Guest screen disconnected ({event.value_nick}).")
+
+    def usb_devices(self):
+        if self.session is None or SpiceClientGtk is None:
+            return
+        dialog = Gtk.Dialog(title="USB devices for the guest", transient_for=self, modal=True)
+        dialog.add_button("_Close", Gtk.ResponseType.CLOSE)
+        widget = SpiceClientGtk.UsbDeviceWidget.new(self.session, None)
+        name(widget, "USB devices. Check a device to send it to the guest.")
+        dialog.get_content_area().add(widget)
+        dialog.show_all()
+        dialog.run()
+        dialog.destroy()
+        self.focus_guest()
+
+    def focus_guest(self):
+        widget = self.display or self.vnc
+        if widget:
+            widget.grab_focus()
+
+    def toggle_fullscreen(self):
+        if self.fullscreen_on:
+            self.unfullscreen()
+            self.guest_bar.show()
+        else:
+            self.fullscreen()
+            self.guest_bar.hide()
+        self.fullscreen_on = not self.fullscreen_on
+        announce(self, "Full screen" if self.fullscreen_on else "Full screen off")
+        self.focus_guest()
+
+    def on_key(self, _, event):
+        page = self.stack.get_visible_child_name()
+        if page == "library" or not event.state & SHIFT or event.state & (CTRL | ALT):
+            return False
+        if event.keyval == Gdk.KEY_F12:
+            if page == "guest":
+                self.leave_guest()
+            else:
+                self.leave_console()
+            return True
+        if event.keyval == Gdk.KEY_F11 and page == "guest":
+            self.toggle_fullscreen()
+            return True
+        return False
+
+    def leave_guest(self, quiet=False):
+        session, self.session = self.session, None
+        if self.fullscreen_on:
+            self.toggle_fullscreen()
+        if self.display:
+            self.display.destroy()
+            self.display = None
+        if session:
+            session.disconnect()
+        if self.vnc:
+            vnc, self.vnc = self.vnc, None
+            vnc.close()
+            vnc.destroy()
+        if self.vnc_socket:
+            self.vnc_socket.close()
+            self.vnc_socket = None
+        self.audio = None
+        self.back_to_list(quiet)
+
+    def back_to_list(self, quiet=False):
+        if self.stack.get_visible_child_name() == "library" and quiet:
+            return
+        self.show_page("library")
+        self.set_title(APP)
+        self.refresh()
+        self.tree.grab_focus()
+        if not quiet:
+            announce(self, "Virtual machines")
+
+    # The text console ----------------------------------------------------
+
+    def open_console(self):
+        domain = self.selected()
+        if domain is None:
+            return
+        if Vte is None:
+            error(self, "The terminal part (VTE) is not installed.")
+            return
+        try:
+            if not mx.get_other(machines.inactive_xml(domain))["serial"]:
+                raise ValueError("This machine has no serial console. Turn it on in Settings, Other devices, "
+                                 "then shut the machine down and start it again.")
+            if not domain.isActive():
+                domain = machines.start(self.conn, domain)
+                announce(self, f"{domain.name()} started")
+            elif mx.parse(domain.XMLDesc(0)).find("devices/console") is None:
+                raise ValueError("The serial console was added after this machine started. Shut it down and "
+                                 "start it again.")
+        except (libvirt.libvirtError, ValueError, OSError) as exc:
+            error(self, exc)
+            self.refresh()
+            return
+        terminal = Vte.Terminal()
+        self.terminal = terminal
+        name(terminal, f"Text console of {domain.name()}. Shift+F12 returns to the machine list.")
+        terminal.set_scrollback_lines(10000)
+        terminal.connect("child-exited", lambda *_: self.console_closed(terminal))
+        self.console.pack_start(terminal, True, True, 0)
+        terminal.show()
+        self.show_page("console")
+        self.set_title(f"{domain.name()} text console - {APP}")
+        argv = ["virsh", "-c", self.conn.getURI(), "console", "--force", domain.UUIDString()]
+        terminal.spawn_async(Vte.PtyFlags.DEFAULT, None, argv, None, GLib.SpawnFlags.SEARCH_PATH, None, None,
+                             -1, None, self.console_spawned, None)
+        terminal.grab_focus()
+        announce(self, f"Text console of {domain.name()}. Press Enter if nothing is shown. Shift plus F12 returns.")
+
+    def console_spawned(self, terminal, pid, err, *_):
+        if err is not None or pid <= 0:
+            self.leave_console()
+            error(self, getattr(err, "message", None) or "The console could not be opened.")
+            return
+        self.console_pid = pid
+
+    def console_closed(self, terminal):
+        if terminal is self.terminal:
+            self.console_pid = None
+            self.leave_console()
+
+    def leave_console(self):
+        terminal, self.terminal = self.terminal, None
+        pid, self.console_pid = self.console_pid, None
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        if terminal:
+            terminal.destroy()
+        self.back_to_list()
+
+    def on_destroy(self, *_):
+        GLib.source_remove(self.timer)
+        session, self.session = self.session, None
+        if session:
+            session.disconnect()
+        if self.console_pid:
+            try:
+                os.kill(self.console_pid, signal.SIGTERM)
+            except OSError:
+                pass
+        self.conn.close()
+
+
+HELP = """Usage: sona-virtual-machines [--prepare-mint | --help | --version]
+
+Sona Virtual Machines runs QEMU and KVM machines through libvirt's
+session service (qemu:///session), by keyboard and screen reader.
+
+  --prepare-mint   make the Linux Mint 27 MATE machine if it is missing
+  --help           show this text
+  --version        show the version
+"""
+
+
+def prepare_mint():
+    conn = machines.open_connection()
+    try:
+        for domain in machines.managed(conn):
+            if domain.name() == "Linux Mint 27 MATE Beta":
+                return 0
+        machines.create_machine(conn, {"name": "Linux Mint 27 MATE Beta", "iso": str(dialogs.MINT_ISO),
+                                       "memory": 4096, "vcpus": 2, "size": 40, "os": "linux"})
+    finally:
+        conn.close()
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv if argv is None else argv)
+    if len(argv) == 2 and argv[1] in ("--help", "-h"):
+        print(HELP, end="")
+        return 0
+    if len(argv) == 2 and argv[1] == "--version":
+        print(f"{APP} {VERSION}")
+        return 0
+    if len(argv) == 2 and argv[1] == "--prepare-mint":
+        return prepare_mint()
+    app = Gtk.Application(application_id="org.sona.VirtualMachines", flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def activate(app):
+        if app.get_active_window():
+            app.get_active_window().present()
+            return
+        try:
+            window = Window(app, machines.open_connection())
+            window.show_all()
+            window.usb_button.hide()
+            window.tree.grab_focus()
+        except (libvirt.libvirtError, OSError) as exc:
+            error(None, exc)
+    app.connect("activate", activate)
+    return app.run(argv)
