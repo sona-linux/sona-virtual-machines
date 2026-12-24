@@ -128,6 +128,33 @@ def type_text(text):
     time.sleep(0.3)
 
 
+def alert_text():
+    """The words of an open message window (an error, a question), as a
+    screen reader would read them; "" when there is none."""
+    Atspi.init()
+    found = []
+
+    def walk(node, depth=0):
+        if node is None or depth > 12 or len(found) > 20:
+            return
+        try:
+            role = node.get_role()
+            if role in (Atspi.Role.LABEL, Atspi.Role.STATIC) and node.get_name():
+                found.append(node.get_name())
+            for i in range(node.get_child_count()):
+                walk(node.get_child_at_index(i), depth + 1)
+        except Exception:  # noqa: BLE001
+            return
+    desktop = Atspi.get_desktop(0)
+    for a in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(a)
+        for w in range(app.get_child_count() if app else 0):
+            win = app.get_child_at_index(w)
+            if win is not None and win.get_role() == Atspi.Role.ALERT:
+                walk(win)
+    return " ".join(found)
+
+
 def state(domain):
     code = domain.state()[0]
     return {libvirt.VIR_DOMAIN_RUNNING: "running", libvirt.VIR_DOMAIN_SHUTOFF: "off",
@@ -321,7 +348,9 @@ def run_steps(conn, since, shared):
     # 6. Start it from the list; the guest writes into the shared folder.
     t = time.time()
     key("ctrl+r")
-    check(said(f"{NAME} started", t), "Control+R starts it with the shared folder")
+    if not check(said(f"{NAME} started", t), "Control+R starts it with the shared folder"):
+        print(f"NOTE the window says: {alert_text() or 'nothing'}", flush=True)
+        stop("the machine did not start with its shared folder")
     written = shared / "from-guest.txt"
     check(wait(written.exists, 120), "the guest wrote into the shared folder")
     if written.exists():
