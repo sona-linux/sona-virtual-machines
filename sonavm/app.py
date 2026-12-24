@@ -53,6 +53,9 @@ class Window(Gtk.ApplicationWindow):
         self.terminal = self.console_pid = None
         self.fullscreen_on = False
         self.captured = False
+        # True from Control+Alt+G or a click into the guest screen until the
+        # capture ends: the only times the keyboard may be captured.
+        self.capture_asked = False
         self.usb_manager = None
         self.usb_quiet_until = 0
         self.guest_domain = None
@@ -617,13 +620,17 @@ class Window(Gtk.ApplicationWindow):
         resize = mx.mark_get(machines.inactive_xml(domain), "resize-guest", "yes") == "yes"
         vnc.set_scaling(True)
         vnc.set_allow_resize(resize)
-        vnc.set_keyboard_grab(True)
+        # Not on its own when the pointer comes over the screen: gtk-vnc
+        # captures the keyboard with the pointer, which capture() and a click
+        # ask for (on_screen_click).
+        vnc.set_keyboard_grab(False)
         vnc.set_pointer_grab(True)
+        vnc.connect("button-press-event", self.on_screen_click)
         # Control and Alt pressed together, alone, release the capture.
         vnc.set_grab_keys(GtkVnc.GrabSequence.new_from_string("Control_L+Alt_L"))
-        vnc.connect("vnc-keyboard-grab", lambda widget: widget is self.vnc and self.on_grab(True))
+        vnc.connect("vnc-keyboard-grab", lambda widget: widget is self.vnc and self.on_vnc_grab())
         vnc.connect("vnc-keyboard-ungrab", lambda widget: widget is self.vnc and self.on_grab(False))
-        vnc.connect("vnc-pointer-grab", lambda widget: widget is self.vnc and self.on_grab(True))
+        vnc.connect("vnc-pointer-grab", lambda widget: widget is self.vnc and self.on_vnc_grab())
         vnc.connect("vnc-pointer-ungrab", lambda widget: widget is self.vnc and self.on_grab(False))
         vnc.connect("vnc-disconnected", lambda widget: widget is self.vnc and self.leave_guest())
         name(vnc, "Guest screen. Control+Alt+G captures the keyboard and mouse. Shift+F12 returns to the machine list.")
@@ -637,6 +644,7 @@ class Window(Gtk.ApplicationWindow):
 
     def enter_guest(self, domain):
         self.guest_domain = domain
+        self.capture_asked = False
         self.show_page("guest")
         self.set_title(f"{domain.name()} - {APP}")
 
@@ -652,6 +660,12 @@ class Window(Gtk.ApplicationWindow):
             self.display.set_property("resize-guest", self.resize_guest)
             # Control and Alt pressed together, alone, release the capture.
             self.display.set_grab_keys(SpiceClientGtk.GrabSequence.new_from_string("Control_L+Alt_L"))
+            # spice-gtk captures the keyboard whenever the pointer is over the
+            # screen and it has the focus, which a person who does not see the
+            # pointer cannot know. Only Control+Alt+G (capture) and a click into
+            # the screen (on_screen_click) turn that on, until it is released.
+            self.display.set_property("grab-keyboard", False)
+            self.display.connect("button-press-event", self.on_screen_click)
             self.display.connect("keyboard-grab", lambda widget, on: widget is self.display
                                  and self.on_grab(bool(on)))
             self.guest.pack_end(self.display, True, True, 0)
@@ -735,6 +749,7 @@ class Window(Gtk.ApplicationWindow):
         if self.captured:
             announce(self, "Already captured. Press Control and Alt together to release.")
             return
+        self.allow_capture(widget)
         widget.grab_focus()
         top = widget.get_toplevel()
         alloc = widget.get_allocation()
@@ -746,6 +761,9 @@ class Window(Gtk.ApplicationWindow):
         ox, oy = origin[-2], origin[-1]
         pointer = Gdk.Display.get_default().get_default_seat().get_pointer()
         pointer.warp(top.get_screen(), ox + point[0], oy + point[1])
+        # A second, small move: spice-gtk takes the keyboard on a movement
+        # over the screen, also when the pointer was already in the middle.
+        pointer.warp(top.get_screen(), ox + point[0] + 1, oy + point[1])
         if widget is self.vnc:
             # The VNC viewer can be told to capture at once.
             widget.force_grab(True)
@@ -757,7 +775,38 @@ class Window(Gtk.ApplicationWindow):
                            "Control+Alt+G again.")
         return False
 
+    def allow_capture(self, widget):
+        """The person asked: from now until the capture ends, the guest
+        screen may take the keyboard."""
+        self.capture_asked = True
+        if widget is self.display and widget is not None:
+            widget.set_property("grab-keyboard", True)
+
+    def on_screen_click(self, widget, event):
+        """A click into the guest screen captures, as in VMware. The click
+        itself still goes to the guest."""
+        if widget not in (self.display, self.vnc) or self.captured:
+            return False
+        self.allow_capture(widget)
+        if widget is self.vnc:
+            widget.force_grab(True)
+        return False
+
+    def on_vnc_grab(self):
+        """gtk-vnc also captures when Control and Alt are pressed alone
+        while nothing is captured. Only an asked capture stays."""
+        if not self.capture_asked:
+            vnc = self.vnc
+            GLib.idle_add(lambda: vnc is self.vnc and vnc.force_grab(False) and False)
+            return
+        self.on_grab(True)
+
     def on_grab(self, on):
+        if not on:
+            # Released: no capture again until the person asks.
+            self.capture_asked = False
+            if self.display is not None:
+                self.display.set_property("grab-keyboard", False)
         if on == self.captured:
             return
         self.captured = on
@@ -808,8 +857,12 @@ class Window(Gtk.ApplicationWindow):
         if self.fullscreen_on:
             self.toggle_fullscreen()
         if self.display:
-            self.display.destroy()
-            self.display = None
+            # The focus off it first: spice-gtk, destroyed with the focus and
+            # no capture, reports the focus going away after its session is
+            # gone (GSpice-CRITICAL warnings).
+            self.set_focus(None)
+            display, self.display = self.display, None
+            display.destroy()
         if session:
             session.disconnect()
         if self.vnc:

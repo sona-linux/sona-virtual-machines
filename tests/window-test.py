@@ -155,6 +155,26 @@ def alert_text():
     return " ".join(found)
 
 
+def pointer_over_window(dx=0, dy=0):
+    """The mouse pointer over the middle of the window, a little below its
+    buttons: over the guest screen when it is open."""
+    # The active window: GTK also makes small hidden windows of the same name.
+    active = subprocess.run(["xdotool", "getactivewindow"], capture_output=True, text=True,
+                            check=True).stdout.strip()
+    shell = subprocess.run(["xdotool", "getwindowgeometry", "--shell", active],
+                           capture_output=True, text=True, check=True).stdout
+    size = dict(line.split("=", 1) for line in shell.split())
+    x = int(size["X"]) + int(size["WIDTH"]) // 2 + dx
+    y = int(size["Y"]) + int(size["HEIGHT"]) // 2 + 40 + dy
+    subprocess.run(["xdotool", "mousemove", str(x), str(y)], check=True)
+    time.sleep(0.3)
+
+
+def captured_since(since):
+    return any(e["kind"] == "say" and "captured" in e["text"].lower() and "already" not in e["text"].lower()
+               and e["t"] >= since for e in events())
+
+
 def state(domain):
     code = domain.state()[0]
     return {libvirt.VIR_DOMAIN_RUNNING: "running", libvirt.VIR_DOMAIN_SHUTOFF: "off",
@@ -262,12 +282,35 @@ def run_steps(conn, since, shared):
           f"with the memory typed in ({root.findtext('memory')} KiB)")
     check(focused("Virtual machines", t), f"back on the machine list ({last_focus()})")
 
-    # 2. Enter starts it and opens its screen; Shift+F12 goes back.
+    # 2. Enter starts it and opens its screen; Shift+F12 goes back. The
+    # pointer is over the window, as it may well be for a person who does
+    # not see it: the keyboard must stay theirs until they ask.
+    pointer_over_window()
     t = time.time()
     key("Return")
     check(wait(lambda: state(domain) == "running", 30), "Enter starts the machine")
     check(said(f"{NAME} started", t), "and the window says so")
     check(said("Guest screen", t), "its screen opens")
+    pointer_over_window(5, 5)
+    time.sleep(3)
+    check(not captured_since(t), "with the pointer over the screen, the keyboard is not captured by itself")
+    t = time.time()
+    key("ctrl+alt+g")
+    check(said("Keyboard and mouse captured", t), "Control+Alt+G captures the keyboard and mouse")
+    t = time.time()
+    key("Control_L+Alt_L")
+    check(said("Keyboard released", t), "Control and Alt together, alone, release them")
+    t = time.time()
+    pointer_over_window(-20, 10)
+    pointer_over_window(15, -5)
+    time.sleep(3)
+    check(not captured_since(t), "moving the pointer over the screen does not capture them again")
+    t = time.time()
+    subprocess.run(["xdotool", "click", "1"], check=True)
+    check(said("Keyboard and mouse captured", t), "a click into the screen captures them")
+    t = time.time()
+    key("Control_L+Alt_L")
+    check(said("Keyboard released", t), "and Control and Alt release them again")
     t = time.time()
     key("shift+F12")
     check(said("Virtual machines", t), "Shift+F12 goes back to the list")
