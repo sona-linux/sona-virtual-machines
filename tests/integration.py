@@ -1221,6 +1221,7 @@ def gtk_checks(conn, made):
     check(pump(20, lambda: window.display is not None), "guest screen opened over SPICE")
     check(window.accel not in Gtk.accel_groups_from_object(window), "no shortcuts while on the guest screen")
     check(window.display is not None and window.display.get_property("resize-guest"), "guest resizes to the window")
+    not_by_itself(Gtk, window, pump, "SPICE")
     capture_and_release(Gtk, window, pump, "SPICE")
     check(window.usb_manager is not None, "plugged in USB devices are watched while the SPICE screen is open")
     usb_question(Gtk, window, pump, nameless, mnemonics, walk)
@@ -1261,6 +1262,7 @@ def gtk_checks(conn, made):
     pump(0.2)
     window.open_guest()
     check(pump(20, lambda: window.vnc is not None and window.vnc.is_open()), "guest screen opened over VNC")
+    not_by_itself(Gtk, window, pump, "VNC")
     capture_and_release(Gtk, window, pump, "VNC")
     window.leave_guest()
     pump(0.3)
@@ -1361,6 +1363,27 @@ def usb_question(Gtk, window, pump, nameless, mnemonics, walk):
     result = usbpopup.ask(window, "Test Maker Test Stick", "Linux test")
     check(result == (usbpopup.KEEP, False), f"the USB question returns keep ({result})")
     pump(0.2)
+
+
+def not_by_itself(Gtk, window, pump, kind):
+    """With the keyboard on the guest screen and the pointer moving over it,
+    nothing is captured until the person asks (Control+Alt+G or a click)."""
+    from gi.repository import Gdk
+    widget = window.display or window.vnc
+    window.present()
+    widget.grab_focus()
+    pump(0.3)
+    top = widget.get_toplevel()
+    alloc = widget.get_allocation()
+    point = widget.translate_coordinates(top, alloc.width // 2, alloc.height // 2)
+    origin = top.get_window().get_origin()
+    pointer = Gdk.Display.get_default().get_default_seat().get_pointer()
+    # Off the screen (onto the window's top corner, above it) and back on:
+    # the pointer coming over the screen, then moving on it.
+    for x, y in ((5, 5), (point[0], point[1]), (point[0] + 7, point[1]), (point[0] + 14, point[1])):
+        pointer.warp(top.get_screen(), origin[-2] + x, origin[-1] + y)
+        pump(0.5)
+    check(not window.captured, f"with the pointer over the {kind} screen, nothing is captured by itself")
 
 
 def capture_and_release(Gtk, window, pump, kind):
