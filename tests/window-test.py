@@ -118,6 +118,100 @@ def last_focus():
     return f"{found[-1]['role']} {found[-1]['name']!r}" if found else "nothing"
 
 
+# What a screen reader finds in a window -----------------------------------
+
+FIELDS = ["Name", "System type", "Installer disc", "Architecture", "Firmware", "Memory in MiB",
+          "Processors", "Disk size in GiB"]
+LABELS = (Atspi.Role.LABEL, Atspi.Role.STATIC)
+# Containers a screen reader looks into for a dialog's own text (NVDA's
+# getDialogText, which Linda follows).
+INSIDE = (Atspi.Role.FILLER, Atspi.Role.PANEL, Atspi.Role.UNKNOWN, Atspi.Role.SECTION,
+          Atspi.Role.SCROLL_PANE, Atspi.Role.VIEWPORT, Atspi.Role.GROUPING)
+
+
+def window_named(title):
+    Atspi.init()
+    desktop = Atspi.get_desktop(0)
+    for a in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(a)
+        for w in range(app.get_child_count() if app else 0):
+            win = app.get_child_at_index(w)
+            if win is not None and win.get_name() == title:
+                return win
+    return None
+
+
+def shown(node):
+    return node.get_state_set().contains(Atspi.StateType.SHOWING)
+
+
+def children(node):
+    return [c for c in (node.get_child_at_index(i) for i in range(node.get_child_count())) if c is not None]
+
+
+def labels_in_order(node, found=None):
+    found = [] if found is None else found
+    for child in children(node):
+        if child.get_role() in LABELS and shown(child):
+            found.append(child.get_name())
+        labels_in_order(child, found)
+    return found
+
+
+def dialog_text(node):
+    """The text a screen reader says when the window opens: its labels,
+    except a label just before a control of the same name (that is the
+    control's own label, said with the control)."""
+    said = []
+    kids = [c for c in children(node) if shown(c)]
+    for index, child in enumerate(kids):
+        role = child.get_role()
+        if role in INSIDE:
+            said += dialog_text(child)
+            continue
+        if role not in LABELS or not child.get_name():
+            continue
+        after = kids[index + 1] if index + 1 < len(kids) else None
+        if after is not None and after.get_role() not in LABELS + (Atspi.Role.PUSH_BUTTON, Atspi.Role.SEPARATOR) \
+                and after.get_name() == child.get_name():
+            continue
+        said.append(child.get_name())
+    return said
+
+
+def related(node, kind):
+    names = []
+    for relation in node.get_relation_set():
+        if relation.get_relation_type() == kind:
+            names += [relation.get_target(i).get_name() for i in range(relation.get_n_targets())]
+    return names
+
+
+def fields_read_right(title):
+    """The window's fields: in reading order, each label tied to its own
+    field both ways, and no field name said as text of its own."""
+    win = window_named(title)
+    if win is None:
+        return check(False, f"{title}: the window is on the accessibility bus")
+    order = [name for name in labels_in_order(win) if name in FIELDS]
+    check(order == FIELDS, f"{title}: the field names come top to bottom ({order})")
+    loose = [name for name in dialog_text(win) if name in FIELDS]
+    check(not loose, f"{title}: no field name is read as the window's text ({loose})")
+    wrong = []
+
+    def walk(node):
+        for child in children(node):
+            name = child.get_name()
+            if child.get_role() in LABELS and name in FIELDS and related(child, Atspi.RelationType.LABEL_FOR) != [name]:
+                wrong.append(f"label {name} -> {related(child, Atspi.RelationType.LABEL_FOR)}")
+            elif child.get_role() not in LABELS and name in FIELDS \
+                    and related(child, Atspi.RelationType.LABELLED_BY) != [name]:
+                wrong.append(f"field {name} <- {related(child, Atspi.RelationType.LABELLED_BY)}")
+            walk(child)
+    walk(win)
+    check(not wrong, f"{title}: each label is for its own field, and each field is labelled by it ({wrong})")
+
+
 def key(*names):
     subprocess.run(["xdotool", "key", "--delay", "80", *names], check=True)
     time.sleep(0.5)
@@ -262,6 +356,7 @@ def run_steps(conn, since, shared):
     t = time.time()
     key("ctrl+n")
     check(focused("Name", t), f"Control+N opens New virtual machine, on Name ({last_focus()})")
+    fields_read_right("New virtual machine")
     type_text(NAME)
     key("alt+d")
     check(focused("Installer disc", t), f"Alt+D goes to Installer disc ({last_focus()})")

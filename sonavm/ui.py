@@ -91,6 +91,35 @@ class Form(Gtk.Grid):
         super().__init__(column_spacing=12, row_spacing=8)
         self.rows = 0
 
+    def attach(self, child, left, top, width, height):
+        super().attach(child, left, top, width, height)
+        self._in_reading_order()
+
+    def _in_reading_order(self):
+        """A GtkGrid keeps its children newest first, and the screen reader
+        gets them in that order. So Linda found every label after its
+        field, not before it, took the labels for the window's own text and
+        read them all, from the last field up, when a window opened. The
+        children are put back top to bottom, left to right: GtkGrid puts
+        each one it is given first, so they are given last one first."""
+        children = self.get_children()
+
+        def place(widget):
+            return tuple(self.child_get_property(widget, key)
+                         for key in ("top-attach", "left-attach", "width", "height"))
+        wanted = sorted(children, key=place)
+        if children == wanted:
+            return
+        top = self.get_toplevel()
+        focus = top.get_focus() if isinstance(top, Gtk.Window) else None
+        placed = [(widget, place(widget)) for widget in wanted]
+        for widget in children:
+            Gtk.Container.remove(self, widget)
+        for widget, (row, column, width, height) in reversed(placed):
+            Gtk.Grid.attach(self, widget, column, row, width, height)
+        if focus is not None and focus in children:
+            focus.grab_focus()
+
     def add(self, text, control, extra=None):
         label = Gtk.Label.new_with_mnemonic(text)
         label.set_xalign(0)
