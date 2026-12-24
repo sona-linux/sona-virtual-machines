@@ -137,6 +137,11 @@ TESTS
   folder, D-Bus, libvirt session and hidden display, and no sound. It
   never touches your own machines. SVM_TEST_DIR (under /tmp) and
   SVM_TEST_DISPLAY choose its folder and display number.
+- tests/window-test.sh: the window itself, used by its keys and read
+  through the accessibility bus, in the same private world: a new
+  machine, starting it, a snapshot taken and put back, and a shared
+  folder that a very small Linux in the machine (tests/guest.nix) reads
+  and writes. What the window announces goes to a stand-in spd-say.
 
 
 LICENSE
