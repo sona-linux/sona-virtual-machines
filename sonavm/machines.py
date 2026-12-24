@@ -5,6 +5,7 @@ the main thread, the copying (plain qemu-img, safe in a thread) and a
 finish step in the main thread that talks to libvirt again.
 """
 import os
+import shutil
 import time
 import uuid as uuidlib
 from pathlib import Path
@@ -72,6 +73,20 @@ def open_system():
 
 def system_reason(text):
     return host.system_reason(text)
+
+
+SYSTEM_SOCKETS = ("/run/libvirt/libvirt-sock", "/run/libvirt/virtqemud-sock")
+
+
+def system_absent(sockets=SYSTEM_SOCKETS):
+    """True when there is nothing of the system libvirt to show or to
+    explain: it is turned off, or this computer has neither the system
+    libvirt service nor vmctl. Then the window says nothing about it."""
+    if SYSTEM_URI in ("", "none"):
+        return True
+    if SYSTEM_URI != "qemu:///system" or shutil.which("vmctl"):
+        return False
+    return not any(os.path.exists(path) for path in sockets)
 
 
 def is_vmctl(root):

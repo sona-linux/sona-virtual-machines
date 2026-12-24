@@ -735,7 +735,16 @@ def system_setup(conn):
           f"a system libvirt this account may not use is explained ({reason})")
     machines.SYSTEM_URI = "none"
     check(machines.open_system()[0] is None, "the system libvirt can be turned off")
+    check(machines.system_absent(), "and then the window says nothing about it")
+    # A computer with neither the system libvirt nor vmctl: nothing to say.
+    machines.SYSTEM_URI = "qemu:///system"
+    if not shutil.which("vmctl"):
+        check(machines.system_absent(sockets=(str(BASE / "no-such-socket"),)),
+              "no system libvirt and no vmctl: nothing is said about vmctl's machines")
+    check(not machines.system_absent(sockets=(str(WORK / "fake.iso"),)),
+          "a system libvirt that is there but cannot be opened is explained")
     machines.SYSTEM_URI = uri
+    check(not machines.system_absent(), "a system libvirt at another address is explained")
     # The stand-in daemon.
     for sub in ("run", "home", "config", "data", "cache"):
         (sysbase / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -828,6 +837,12 @@ def system_gui(Gtk, GLib, window, pump, nameless, walk):
     if system is None:
         return
     vm = SYSTEM["vm"]
+    # Turned off: no status line at all.
+    machines.SYSTEM_URI = "none"
+    window.system_opened(None, "turned off (SONA_VM_SYSTEM_URI=none).")
+    pump(0.2)
+    check(not window.system_status.get_visible(), "no status line when the system libvirt is turned off")
+    machines.SYSTEM_URI = SYSTEM["uri"]
     # The status line when the system libvirt cannot be opened.
     window.system_opened(None, "the system libvirt service is not running. Turn on vmctl in Sona Manager.")
     pump(0.2)

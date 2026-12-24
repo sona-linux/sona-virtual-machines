@@ -239,7 +239,10 @@ class Window(Gtk.ApplicationWindow):
 
     def system_opened(self, conn, reason):
         self.system, self.system_reason = conn, reason
-        if conn is None:
+        if conn is None and machines.system_absent():
+            # No system libvirt and no vmctl here: nothing to say about them.
+            self.show_system_status(None)
+        elif conn is None:
             self.show_system_status(f"vmctl's machines can't be shown: {reason}")
         else:
             self.show_system_status(None)
