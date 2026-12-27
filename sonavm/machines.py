@@ -370,6 +370,7 @@ def stale(path):
 def refresh_paths(conn, domain):
     root = inactive_xml(domain)
     changed = mx.refresh_paths(root, host.find_emulator, host.find_loader, stale)
+    changed = mx.usb_upgrade(root) or changed
     if ensure_firmware(root) or changed:
         domain = define(conn, root)
     return domain
@@ -428,11 +429,35 @@ def start(conn, domain, paused=False):
     if mx.is_managed(root) and is_session(conn):
         domain = refresh_paths(conn, domain)
         root = inactive_xml(domain)
+    # QEMU in the session runs as this person: a passed through USB device
+    # they may not open stops the start with a word that says nothing.
+    # Say which one and why first. One that is not plugged in is optional.
+    if is_session(conn):
+        hostdevs = mx.get_usb(root)["hostdevs"]
+        if hostdevs:
+            denied = host.usb_access(hostdevs)["denied"]
+            if denied:
+                raise ValueError(host.usb_denied_text(denied))
     flags = libvirt.VIR_DOMAIN_START_PAUSED if paused else 0
     if mx.mark_get(root, "reset-nvram") == "yes":
         reset_nvram(conn, domain, root)
     domain.createWithFlags(flags)
     return domain
+
+
+def started_text(domain, saved=False):
+    """"NAME started", and which passed through USB devices it started
+    without because they are not plugged in."""
+    text = f"{domain.name()} " + ("restored" if saved else "started")
+    try:
+        hostdevs = mx.get_usb(inactive_xml(domain))["hostdevs"]
+    except libvirt.libvirtError:
+        return text
+    missing = host.usb_access(hostdevs, access=lambda *_: True)["missing"] if hostdevs else []
+    if missing:
+        text += (". Not plugged in, so not passed to it: USB device " + ", ".join(missing) +
+                 ". Plug it in and restart the machine, or send it from the screen window.")
+    return text
 
 
 def reset_nvram(conn, domain, root=None):

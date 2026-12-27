@@ -66,6 +66,21 @@ def describe(device):
     return label, f"{vendor}:{product_id}"
 
 
+def to_connect(machine, devices, connected=None, path=None):
+    """The devices plugged in now that the person chose to always send to
+    MACHINE and that are not connected yet: [(device, readable name)].
+    When the screen opens, these are connected without asking."""
+    result = []
+    for device in devices:
+        label, ident = describe(device)
+        if not ident or remembered(machine, ident, path) != CONNECT:
+            continue
+        if connected is not None and connected(device):
+            continue
+        result.append((device, label))
+    return result
+
+
 def ask(parent, device_name, machine_name):
     """The question, in a small window a screen reader reads at once.
     Returns (CONNECT or KEEP, remember)."""
@@ -97,3 +112,16 @@ def ask(parent, device_name, machine_name):
 
 PERMISSION_HELP = ("This computer does not let programs hand USB devices to a machine yet. On NixOS, "
                    "virtualisation.spiceUSBRedirection.enable = true; in the system settings allows it.")
+
+CHANNEL_HELP = ("Each machine can take a few devices from the screen window at once. If it has fewer "
+                "than four, shut it down and start it again: then it gets four.")
+
+
+def help_for(message):
+    """A sentence to add to an error from connecting a USB device."""
+    text = (message or "").lower()
+    if "channel" in text:
+        return CHANNEL_HELP
+    if any(word in text for word in ("permission", "access", "denied", "acl")):
+        return PERMISSION_HELP
+    return ""

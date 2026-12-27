@@ -214,6 +214,43 @@ def every_setting(conn, domain):
     check(order[:2] == ["net:0", "disk:vda"], f"round trip: boot order {order}")
 
 
+# USB devices ------------------------------------------------------------
+
+def usb_devices(conn, domain):
+    """A machine made before: two SPICE USB channels, and a passed through
+    USB device that is not plugged in (dead:beef, checked to be absent).
+    Starting it brings it up to date and it starts without the device."""
+    name = domain.name()
+    absent = ("dead", "beef")
+    if absent in {(d["vendor"], d["product"]) for d in host.usb_devices()}:
+        stop("this computer really has a USB device dead:beef")
+    root = machines.inactive_xml(domain)
+    if root.find("devices/graphics[@type='spice']") is None:
+        check(False, f"{name}: has SPICE graphics for USB channels")
+        return
+    mx.set_usb(root, {"controller": "usb3", "redirect": True, "hostdevs": [absent]})
+    dev = root.find("devices")
+    for node in root.findall("devices/redirdev")[2:]:
+        dev.remove(node)
+    del root.find("devices/hostdev/source").attrib["startupPolicy"]
+    machines.define(conn, root)
+    check(len(machines.inactive_xml(domain).findall("devices/redirdev")) == 2, f"{name}: made like an older machine")
+    domain = machines.start(conn, domain)
+    check(wait(lambda: machines.state(domain) == "Running"),
+          f"{name}: starts although its passed through USB device is not plugged in")
+    for what, xml in (("saved", machines.inactive_xml(domain)), ("running", machines.live_xml(domain))):
+        count = len(xml.findall("devices/redirdev[@type='spicevmc']"))
+        check(count == mx.USB_CHANNELS, f"{name}: {count} SPICE USB channels ({what})")
+    source = machines.inactive_xml(domain).find("devices/hostdev/source")
+    check(source is not None and source.get("startupPolicy") == "optional", f"{name}: the device is optional")
+    text = machines.started_text(domain)
+    check("dead:beef" in text and "Not plugged in" in text, f"{name}: the start says so ({text})")
+    domain.destroy()
+    root = machines.inactive_xml(domain)
+    mx.set_usb(root, dict(mx.get_usb(root), hostdevs=[]))
+    machines.define(conn, root)
+
+
 # 4. Running machines ---------------------------------------------------
 
 def running_machine(conn, domain):
@@ -1425,6 +1462,7 @@ def main():
     values = mx.get_usb(root)
     mx.set_usb(root, dict(values, hostdevs=[]))
     machines.define(conn, root)
+    usb_devices(conn, made["pc"])
     running_machine(conn, made["linux"])
     uefi_snapshot(conn, made["win11"])
     for key in ("i686", "aarch64", "riscv64", "ppc64le", "s390x", "pc"):

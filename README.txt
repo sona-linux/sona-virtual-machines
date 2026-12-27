@@ -47,7 +47,13 @@ WHAT IT DOES
   writes what happened to C:\ProgramData\Sona\shared-folders.log.
 - USB devices: when one is plugged in while a machine's screen is open,
   it asks whether the device goes to the machine, as VMware does, and
-  can remember the answer.
+  can remember the answer. A device remembered as "connect" that is
+  plugged in already is connected when the screen opens. Up to four
+  devices at once go from the screen to a machine. Devices passed
+  through in Settings, USB, are left out when they are not plugged in
+  (the machine starts and says so); when this computer does not let
+  you open one, the machine is not started and the message names the
+  device and the udev rule that allows it.
 - Clone, rename, delete, export a disk (for VMware, VirtualBox or
   Hyper-V), and import a VMware machine (.vmx), an OVA file or a disk
   image.
@@ -158,6 +164,9 @@ TESTS
   while the machine is off and while it runs, and checks that Windows
   downloads WinFsp and the guest tools itself and that the drives work
   from both sides and come back after a restart.
+- tests/test_usb.py: USB channels, passed through devices that are
+  unplugged or not allowed, and remembered devices. The Nix build runs
+  it.
 - tests/run-integration.sh: builds the program, then makes machines with
   every setting, starts small ones, and drives every action and the
   window, in a private test world (tests/private-env.sh): its own home

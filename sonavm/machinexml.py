@@ -49,6 +49,9 @@ AUDIO_LATENCY_US = 20000
 AUDIO_TIMER_US = 5000
 MAX_CPU_ARCHES = ("aarch64", "armv7l", "riscv64")
 USB_CONTROLLERS = [("usb3", "USB 3"), ("usb2", "USB 2"), ("none", "None")]
+# SPICE USB channels: each carries one device sent from the screen
+# window. With two, a third device failed with "No free USB channel".
+USB_CHANNELS = 4
 WATCHDOG_MODELS = [("none", "None"), ("i6300esb", "Intel 6300ESB"), ("itco", "Intel iTCO (Q35 only)")]
 WATCHDOG_ACTIONS = [("reset", "Reset the machine"), ("poweroff", "Power off"),
                     ("shutdown", "Shut down"), ("pause", "Pause"), ("none", "Nothing")]
@@ -930,14 +933,35 @@ def set_usb(root, values):
         values = dict(values, redirect=False)
     drop(dev, "redirdev")
     if values.get("redirect"):
-        for _ in range(2):
+        for _ in range(USB_CHANNELS):
             ET.SubElement(dev, "redirdev", bus="usb", type="spicevmc")
     drop(dev, "hostdev[@type='usb']")
     for vendor, product in values.get("hostdevs", []):
         host = ET.SubElement(dev, "hostdev", mode="subsystem", type="usb", managed="yes")
-        source = ET.SubElement(host, "source")
+        # Optional: the machine starts without the device when it is not
+        # plugged in, instead of not starting at all.
+        source = ET.SubElement(host, "source", startupPolicy="optional")
         ET.SubElement(source, "vendor", id=_hex(vendor))
         ET.SubElement(source, "product", id=_hex(product))
+
+
+def usb_upgrade(root):
+    """Machines made before: as many SPICE USB channels as new machines
+    get, and passed through USB devices that may be unplugged. True when
+    something changed."""
+    changed = False
+    dev = devices(root)
+    channels = dev.findall("redirdev[@type='spicevmc']")
+    if channels:
+        place = list(dev).index(channels[-1]) + 1
+        for _ in range(USB_CHANNELS - len(channels)):
+            dev.insert(place, ET.Element("redirdev", bus="usb", type="spicevmc"))
+            changed = True
+    for source in dev.findall("hostdev[@type='usb']/source"):
+        if source.find("vendor") is not None and source.get("startupPolicy") is None:
+            source.set("startupPolicy", "optional")
+            changed = True
+    return changed
 
 
 def _hex(value):

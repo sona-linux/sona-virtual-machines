@@ -373,7 +373,7 @@ class Window(Gtk.ApplicationWindow):
                 return
             saved = domain.hasManagedSaveImage(0)
             machines.start(domain.connect(), domain)
-            announce(self, f"{domain.name()} " + ("restored" if saved else "started"))
+            announce(self, machines.started_text(domain, saved))
         self.act("start", go)
 
     def power(self, what):
@@ -462,7 +462,7 @@ class Window(Gtk.ApplicationWindow):
             root = machines.inactive_xml(domain)
             mx.mark(root, unattended="started")
             machines.define(self.conn, root)
-        except (libvirt.libvirtError, OSError) as exc:
+        except (libvirt.libvirtError, ValueError, OSError) as exc:
             error(self, exc)
             return
         self.boot_presses = 25
@@ -625,7 +625,7 @@ class Window(Gtk.ApplicationWindow):
             if not domain.isActive():
                 saved = domain.hasManagedSaveImage(0)
                 domain = machines.start(domain.connect(), domain)
-                announce(self, f"{domain.name()} " + ("restored" if saved else "started"))
+                announce(self, machines.started_text(domain, saved))
             root = machines.live_xml(domain)
             graphics = root.find("devices/graphics")
             if graphics is None:
@@ -759,6 +759,11 @@ class Window(Gtk.ApplicationWindow):
         if manager is not self.usb_manager or self.session is None or self.guest_domain is None:
             return
         if GLib.get_monotonic_time() < self.usb_quiet_until:
+            # The devices plugged in already, reported as the screen opens:
+            # nothing is asked, but one the person chose to always send to
+            # this machine goes to it now. (Not through get_devices(): the
+            # list it gives made GLib free memory twice.)
+            GLib.idle_add(self.connect_remembered, manager, device)
             return
         # Asked after the signal is done, not inside it.
         GLib.idle_add(self.ask_usb, manager, device)
@@ -792,9 +797,23 @@ class Window(Gtk.ApplicationWindow):
             announce(self, f"{label} connected to {machine_name}.")
         except GLib.Error as exc:
             text = f"{label} could not be connected to {machine_name}: {exc.message}"
-            if any(word in exc.message.lower() for word in ("permission", "access", "denied", "acl")):
-                text += " " + usbpopup.PERMISSION_HELP
-            error(self, text)
+            extra = usbpopup.help_for(exc.message)
+            error(self, f"{text} {extra}" if extra else text)
+
+    def connect_remembered(self, manager, device):
+        """A device plugged in already when the screen opened: connected
+        if it was remembered as "connect" for this machine."""
+        if manager is not self.usb_manager or self.session is None or self.guest_domain is None:
+            return False
+        machine_id, machine_name = self.guest_domain.UUIDString(), self.guest_domain.name()
+        for device, label in usbpopup.to_connect(machine_id, [device], connected=manager.is_device_connected):
+            try:
+                manager.can_redirect_device(device)
+            except GLib.Error as exc:
+                error(self, f"{label} can't be connected to {machine_name}: {exc.message}")
+                continue
+            manager.connect_device_async(device, None, self.on_usb_connected, (label, machine_name))
+        return False
 
     def usb_devices(self):
         if self.session is None or SpiceClientGtk is None:
@@ -976,7 +995,7 @@ class Window(Gtk.ApplicationWindow):
                                  "then shut the machine down and start it again.")
             if not domain.isActive():
                 domain = machines.start(domain.connect(), domain)
-                announce(self, f"{domain.name()} started")
+                announce(self, machines.started_text(domain))
             elif mx.parse(domain.XMLDesc(0)).find("devices/console") is None:
                 raise ValueError("The serial console was added after this machine started. Shut it down and "
                                  "start it again.")

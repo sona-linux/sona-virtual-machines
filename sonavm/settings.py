@@ -875,10 +875,14 @@ class UsbPage(Page):
         self.add(scroll, True)
         self.enabled = Gtk.CheckButton.new_with_mnemonic("_Pass this device to the guest")
         self.add(self.enabled)
-        self.add(note("Passing a device through needs write access to it (/dev/bus/usb). On most systems "
-                      "that needs a udev rule; the machine then fails to start with a plain error."))
+        self.add(note("A passed through device that is not plugged in is left out: the machine starts "
+                      "without it and says so. Passing a device through needs write access to it "
+                      "(/dev/bus/usb); without it the machine is not started, and the message says which "
+                      "device and the udev rule that allows it."))
         self.add(note("A USB device plugged in while this machine's screen is open is offered to it in a "
-                      "small window. Answers you chose to remember there can be forgotten here."))
+                      "small window. A device you chose to always connect is also connected when the screen "
+                      "opens, if it is plugged in already. Up to four devices can be sent from the screen at "
+                      "once. Answers you chose to remember can be forgotten here."))
         self.buttons(button("_Forget remembered answers for plugged in devices", self.forget_usb))
         self.tree.get_selection().connect("changed", lambda *_: self.sync_check())
         self.enabled.connect("toggled", lambda *_: self.toggle())

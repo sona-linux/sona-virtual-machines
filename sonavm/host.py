@@ -575,6 +575,40 @@ def usb_devices(sysfs="/sys", ids=None):
     return result
 
 
+def usb_access(hostdevs, devices=None, access=os.access):
+    """For passed through USB devices ([("0xvvvv", "0xpppp")]): which are
+    not plugged in ("vvvv:pppp"), and which this person may not open
+    ((name, "vvvv:pppp", /dev/bus/usb path)). QEMU in the session runs as
+    this person, so a device it cannot open stops the machine starting."""
+    devices = usb_devices() if devices is None else devices
+    missing, denied = [], []
+    for vendor, product in hostdevs:
+        vendor, product = vendor.lower().replace("0x", ""), product.lower().replace("0x", "")
+        found = [d for d in devices if d["vendor"] == vendor and d["product"] == product]
+        if not found:
+            missing.append(f"{vendor}:{product}")
+            continue
+        for dev in found:
+            try:
+                path = f"/dev/bus/usb/{int(dev['bus']):03d}/{int(dev['device']):03d}"
+            except (TypeError, ValueError):
+                continue
+            if not access(path, os.R_OK | os.W_OK):
+                denied.append((dev["name"], f"{vendor}:{product}", path))
+    return {"missing": missing, "denied": denied}
+
+
+def usb_denied_text(denied):
+    names = ", ".join(f"{name} ({path})" for name, _ident, path in denied)
+    rules = "\n".join(f'SUBSYSTEM=="usb", ATTR{{idVendor}}=="{ident.split(":")[0]}", '
+                      f'ATTR{{idProduct}}=="{ident.split(":")[1]}", TAG+="uaccess"'
+                      for _name, ident, _path in denied)
+    return (f"The machine was not started: this computer does not let you open {names}, which is passed "
+            "through to it. Take it out in Settings, USB, or send it from the screen window instead "
+            "(USB devices). To pass it through, an administrator adds a udev rule like this, then plugs "
+            f"the device in again:\n{rules}")
+
+
 PCI_CLASSES = {"01": "Storage", "02": "Network", "03": "Display", "04": "Multimedia",
                "06": "Bridge", "07": "Communication", "08": "System", "0c": "Serial bus",
                "0d": "Wireless", "12": "Processing accelerator"}
