@@ -39,11 +39,12 @@ def finished(domain):
     return any(line.rstrip().endswith(" Finished.") for line in text.splitlines())
 
 
+# (When libvirt can't say, the disc counts as used: it is not deleted.)
 def in_snapshots(domain, path):
     try:
         return any(path in snap.getXMLDesc(0) for snap in domain.listAllSnapshots(0))
     except winshares.LibvirtError:
-        return False
+        return True
 
 
 def in_other_machines(domain, path):
@@ -54,7 +55,7 @@ def in_other_machines(domain, path):
             if path in other.XMLDesc(winshares.INACTIVE):
                 return True
     except winshares.LibvirtError:
-        return False
+        return True
     return False
 
 
@@ -143,6 +144,9 @@ class Watcher:
     def __init__(self, finished=None, finish=None):
         self.finished = finished or globals()["finished"]
         self.finish = finish or globals()["finish"]
+        # Machines whose failure was told: it is tried again each time, but
+        # said once, because everything said here is spoken.
+        self.told = set()
 
     def step(self, domains):
         events = []
@@ -152,8 +156,12 @@ class Watcher:
                 if not waiting(root) or not domain.isActive() or not self.finished(domain):
                     continue
                 ejected, disc = self.finish(domain)
+                self.told.discard(domain.UUIDString())
                 events.append(("done",) + notice(domain.name(), ejected, disc))
             except (winshares.LibvirtError, OSError, ValueError) as exc:
+                if domain.UUIDString() in self.told:
+                    continue
+                self.told.add(domain.UUIDString())
                 events.append(("failed", f"{domain.name()}: the setup discs could not be ejected",
                                f"{exc}. Settings, CD and DVD drives can eject them."))
         return events

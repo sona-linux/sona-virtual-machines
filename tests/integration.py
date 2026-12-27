@@ -246,8 +246,24 @@ def usb_devices(conn, domain):
     text = machines.started_text(domain)
     check("dead:beef" in text and "Not plugged in" in text, f"{name}: the start says so ({text})")
     domain.destroy()
+    # Enough USB sockets for the four channels and some devices besides the
+    # tablet, on both kinds of controller, in a machine that had two.
+    several = [("dead", f"bee{n}") for n in range(4)]
+    for controller in ("usb3", "usb2"):
+        root = machines.inactive_xml(domain)
+        mx.set_usb(root, {"controller": controller, "redirect": True, "hostdevs": several})
+        for node in root.findall("devices/redirdev")[2:]:
+            root.find("devices").remove(node)
+        try:
+            machines.define(conn, root)
+            domain = machines.start(conn, domain)
+            count = len(machines.live_xml(domain).findall("devices/redirdev"))
+            check(count == mx.USB_CHANNELS, f"{name}: {controller}: {count} channels beside {len(several)} devices")
+            domain.destroy()
+        except (libvirt.libvirtError, ValueError) as exc:
+            check(False, f"{name}: {controller}: does not start with four channels and {len(several)} devices: {exc}")
     root = machines.inactive_xml(domain)
-    mx.set_usb(root, dict(mx.get_usb(root), hostdevs=[]))
+    mx.set_usb(root, {"controller": "usb3", "redirect": True, "hostdevs": []})
     machines.define(conn, root)
 
 

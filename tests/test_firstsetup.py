@@ -14,6 +14,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from sonavm import firstsetup  # noqa: E402
 from sonavm import machinexml as mx  # noqa: E402
+from sonavm import winshares  # noqa: E402
 from test_winshares import Domain, WithGuest  # noqa: E402
 
 FINISHED = (b"2026-12-26T18:20:01 Installing NVDA.\r\n"
@@ -182,6 +183,35 @@ class Watching(Base):
         self.assertEqual(events[0][0], "failed")
         self.assertEqual(events[0][1], "Win: the setup discs could not be ejected")
         self.assertIn("Settings, CD and DVD drives", events[0][2])
+
+    def test_says_it_once_and_goes_on_trying(self):
+        # The window asks every five seconds, and each event is spoken.
+        tries = []
+
+        def finish(domain):
+            tries.append(domain)
+            if len(tries) < 3:
+                raise OSError("the tray is locked")
+            return ["the setup disc"], "deleted"
+        watcher = firstsetup.Watcher(finished=lambda d: True, finish=finish)
+        machine = self.machine()
+        self.assertEqual([[e[0] for e in watcher.step([machine])] for _ in range(3)], [["failed"], [], ["done"]])
+
+    def test_keeps_the_setup_disc_when_it_cannot_tell(self):
+        # libvirt doesn't answer about the snapshots, or the other machines.
+        for what in ("snapshots", "machines"):
+            domain = self.machine()
+
+            def broken(flags=0):
+                raise winshares.LibvirtError("no answer")
+            if what == "snapshots":
+                domain.listAllSnapshots = broken
+            else:
+                conn = domain.connect()
+                conn.listAllDomains = broken
+                domain.connect = lambda conn=conn: conn
+            self.assertEqual(firstsetup.finish(domain)[1], "kept", what)
+            self.assertTrue(self.setup.exists(), what)
 
     def test_names_when_some_discs_were_taken_out_already(self):
         domain = self.machine()

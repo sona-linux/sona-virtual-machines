@@ -4,6 +4,7 @@ import os
 import signal
 import socket
 import sys
+import traceback
 
 import gi
 
@@ -543,6 +544,12 @@ class Window(Gtk.ApplicationWindow):
                 setups = self.setups.step(domains)
                 events = self.shares.step(domains)
             except libvirt.libvirtError:
+                setups, events = [], []
+            except Exception:  # noqa: BLE001
+                # Something unexpected from a guest must not end this for
+                # good: shares_busy would stay set, and nothing be set up
+                # or ejected until the program is started again.
+                traceback.print_exc()
                 setups, events = [], []
             GLib.idle_add(self.shares_said, events, setups)
         threading.Thread(target=work, daemon=True).start()
