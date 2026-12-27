@@ -10,6 +10,14 @@ It uses libvirt's session service (qemu:///session): the machines are
 your own, run as you, and need no administrator password. Their disks
 are in ~/.local/share/sona-virtual-machines/disks.
 
+A disk is not made at its full size. It takes only the space the
+machine has written and grows as the machine writes more, up to the
+size you gave. When files are deleted inside the machine, their space
+goes back to this computer too (Discard: Give freed space back). Windows
+and Linux do this by themselves. Machines made before this get the
+setting at their next start, once; a disk you set back to Default in
+Settings stays so.
+
 
 WHAT IT DOES
 

@@ -358,7 +358,10 @@ class DisksPage(Page):
         self.discard = form.add("_Discard", combo(mx.DISCARD_MODES))
         self.readonly = form.check("Read _only")
         self.add(note("A new disk is made at once. Grow happens at once too, also when the machine is "
-                      "running. Other changes apply at the next start after a full shut down."))
+                      "running. Other changes apply at the next start after a full shut down. "
+                      "Disks take only the space the machine has written, and grow as it writes more. "
+                      "With Discard set to Give freed space back, the space of files deleted inside "
+                      "the machine goes back to this computer too."))
         self.tree.get_selection().connect("changed", lambda *_: self.show_details())
         for item in (self.bus, self.cache, self.discard):
             item.connect("changed", lambda *_: self.change())

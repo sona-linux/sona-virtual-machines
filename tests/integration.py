@@ -257,6 +257,12 @@ def running_machine(conn, domain):
     name = domain.name()
     domain = machines.start(conn, domain)
     check(wait(lambda: machines.state(domain) == "Running"), f"{name}: started")
+    run = Path(os.environ["XDG_RUNTIME_DIR"]) / "libvirt" / "qemu"
+    pidfiles = [p for p in run.rglob("*.pid") if p.name == f"{name}.pid"]
+    cmdline = Path(f"/proc/{pidfiles[0].read_text().strip()}/cmdline").read_bytes().decode() if pidfiles else ""
+    vda = mx.list_disks(machines.inactive_xml(domain))[0]["path"]
+    check(any(vda in arg and '"discard":"unmap"' in arg for arg in cmdline.split("\0")),
+          f"{name}: QEMU gives the space of deleted files back to this computer")
     domain.suspend()
     check(wait(lambda: machines.state(domain) == "Paused"), f"{name}: paused")
     domain.resume()
@@ -520,6 +526,8 @@ def old_machine(conn):
     root = machines.inactive_xml(domain)
     check(root.findtext("devices/emulator").startswith(str(host.links_dir())),
           "0.1 machine: QEMU path moved to the stable link at start")
+    check(mx.list_disks(root)[0]["discard"] == "unmap" and mx.list_disks(root, "cdrom")[0]["discard"] == "default",
+          "0.1 machine: its disk now gives freed space back, its disc is unchanged")
     order = [i["key"] for i in mx.get_boot_order(root) if i["enabled"]]
     check(order == ["disk:vda", "disk:sda"], f"0.1 machine: old boot list read as {order}")
     check(not mx.get_other(root)["serial"], "0.1 machine: has no serial console (Text console says so)")

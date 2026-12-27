@@ -27,7 +27,7 @@ DISK_FORMATS = [("qcow2", "QCOW2 (grows as needed, snapshots)"), ("raw", "Raw")]
 CACHE_MODES = [("default", "Default"), ("none", "None"), ("writeback", "Write back"),
                ("writethrough", "Write through"), ("directsync", "Direct sync"),
                ("unsafe", "Unsafe (fast, may lose data)")]
-DISCARD_MODES = [("default", "Default"), ("unmap", "Pass on (unmap)"), ("ignore", "Ignore")]
+DISCARD_MODES = [("default", "Default"), ("unmap", "Give freed space back (unmap)"), ("ignore", "Ignore")]
 NET_TYPES = [("user", "User networking (NAT, works everywhere)"),
              ("passt", "User networking with passt (port forwarding)"),
              ("network", "Libvirt virtual network"),
@@ -550,7 +550,12 @@ def _nvme_serial(disk):
 
 
 def add_disk(root, path, fmt="qcow2", bus="virtio", device="disk", readonly=False,
-             cache="default", discard="default"):
+             cache="default", discard=None):
+    """DISCARD None means: unmap for a disk the machine writes to, so the
+    space of files deleted inside the machine goes back to this computer
+    (as vmctl does), and nothing for discs and read-only disks."""
+    if discard is None:
+        discard = "unmap" if device == "disk" and not readonly else "default"
     target = next_target(root, bus)
     disk = ET.SubElement(devices(root), "disk", type="file", device=device)
     driver = ET.SubElement(disk, "driver", name="qemu", type=fmt)
@@ -1127,7 +1132,7 @@ def new_machine(spec):
     root = ET.Element("domain", type=spec.get("virt_type", "kvm"))
     ET.SubElement(root, "name").text = name
     ET.SubElement(root, "uuid").text = spec.get("uuid") or str(uuidlib.uuid4())
-    mark(root, os=os_type)
+    mark(root, os=os_type, thin_disks="yes")
     os_node = ET.SubElement(root, "os")
     ET.SubElement(os_node, "type", arch=arch, machine=spec.get("machine") or default_machine(arch)).text = "hvm"
     features = ET.SubElement(root, "features")
@@ -1266,6 +1271,24 @@ SNAPSHOT_STATES = {"running": "Running", "shutoff": "Powered off", "paused": "Pa
 
 
 # Keeping store paths alive --------------------------------------------
+
+def thin_upgrade(root):
+    """Machines made before disks gave freed space back: set discard to
+    unmap on each disk file the machine writes to that has no discard
+    setting yet. Done once (the mark thin-disks), so a disk set back to
+    Default in Settings stays so. Returns True when something changed."""
+    if mark_get(root, "thin-disks") == "yes":
+        return False
+    for disk in root.findall("devices/disk"):
+        driver = disk.find("driver")
+        if (disk.get("device") or "disk") != "disk" or disk.get("type", "file") != "file" or \
+                disk.find("readonly") is not None or driver is None or driver.get("discard"):
+            continue
+        if driver.get("type", "raw") in ("qcow2", "raw"):
+            driver.set("discard", "unmap")
+    mark(root, thin_disks="yes")
+    return True
+
 
 def refresh_paths(root, find_emulator, find_loader, stale):
     """After an update the QEMU and firmware files move (on NixOS they
