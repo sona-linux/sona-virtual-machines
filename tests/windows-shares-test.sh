@@ -6,8 +6,8 @@
 #   tests/windows-shares-test.sh WINDOWS.iso
 #
 # The drivers disc already downloaded by Sona Virtual Machines is used
-# (read only) when it is there. SVM_WIN_KEEP keeps the installed Windows
-# between runs (default /tmp/svm-windows-keep).
+# (read only) when it is there. The installed Windows is deleted at the
+# end; SVM_WIN_KEEP=/tmp/svm-windows-keep keeps it for the next run.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=${SVM_TEST_RESULT:-/tmp/svm-windows-result}

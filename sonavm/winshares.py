@@ -37,10 +37,12 @@ try:
     import libvirt_qemu
     LibvirtError = libvirt.libvirtError
     INACTIVE = libvirt.VIR_DOMAIN_XML_INACTIVE
+    AFFECT_LIVE = libvirt.VIR_DOMAIN_AFFECT_LIVE
 except ImportError:  # the unit tests run without libvirt's Python module
     libvirt = libvirt_qemu = None
     LibvirtError = OSError
     INACTIVE = 2
+    AFFECT_LIVE = 1
 
 GUEST_DIR = "C:\\ProgramData\\Sona"
 SCRIPT_PATH = GUEST_DIR + "\\shared-folders.ps1"

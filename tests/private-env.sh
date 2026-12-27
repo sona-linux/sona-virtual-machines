@@ -9,7 +9,9 @@
 #
 # SVM_TEST_DIR picks the folder (default /tmp/svmt, kept short because a
 # socket path may be 108 characters at most). SVM_TEST_DISPLAY picks the
-# hidden display number (default 93).
+# hidden display number (default 93). At the end the folder, with the
+# test machines and their disks, is deleted to give the space back;
+# SVM_KEEP_TEST_DIR=1 keeps it to look into after a failure.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 base=${SVM_TEST_DIR:-/tmp/svmt}
@@ -34,7 +36,8 @@ if [ -z "${SVM_INNER:-}" ]; then
     chmod 755 "$base/stand-ins/$name"
   done
   export SVM_INNER=1
-  exec env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+  status=0
+  env -u DISPLAY -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
     -u SESSION_MANAGER -u XAUTHORITY -u LIBVIRT_DEFAULT_URI \
     HOME="$base/home" XDG_RUNTIME_DIR="$base/run" \
     XDG_CONFIG_HOME="$base/config" XDG_DATA_HOME="$base/data" \
@@ -43,7 +46,23 @@ if [ -z "${SVM_INNER:-}" ]; then
     DBUS_SYSTEM_BUS_ADDRESS="unix:path=$base/run/no-system-bus" \
     PULSE_SERVER="unix:/nonexistent" GSETTINGS_BACKEND=memory \
     GIO_USE_VFS=local NO_AT_BRIDGE=1 SVM_TEST_DIR="$base" \
-    dbus-run-session -- "$here/private-env.sh" "$@"
+    dbus-run-session -- "$here/private-env.sh" "$@" || status=$?
+  # The inner part stopped every process of the test world; only then is
+  # its folder deleted (never while a daemon of it still runs).
+  if [ -z "${SVM_KEEP_TEST_DIR:-}" ]; then
+    busy=""
+    for dir in /proc/[0-9]*; do
+      { tr '\0' '\n' < "$dir/environ" | grep -q "^XDG_RUNTIME_DIR=$base/"; } 2>/dev/null && busy=1
+      { tr '\0' '\n' < "$dir/cmdline" | grep -q "^[^ ]*$base/"; } 2>/dev/null && busy=1
+    done
+    if [ -n "$busy" ]; then
+      echo "Kept $base: a process of the test world still runs" >&2
+    else
+      chmod -R u+w "$base" 2>/dev/null || true
+      rm -rf "$base"
+    fi
+  fi
+  exit "$status"
 fi
 
 # Inside the private D-Bus session. Prove the world is private first.

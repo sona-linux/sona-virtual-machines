@@ -13,10 +13,10 @@ from gi.repository import Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 import libvirt  # noqa: E402
 
-from . import VERSION, dialogs, machines, usbpopup, winshares  # noqa: E402
+from . import VERSION, dialogs, firstsetup, machines, usbpopup, winshares  # noqa: E402
 from . import machinexml as mx  # noqa: E402
 from .settings import SettingsWindow  # noqa: E402
-from .ui import APP, announce, confirm, error, message, name  # noqa: E402
+from .ui import APP, announce, confirm, error, message, name, notify  # noqa: E402
 
 try:
     gi.require_version("SpiceClientGLib", "2.0")
@@ -123,8 +123,11 @@ class Window(Gtk.ApplicationWindow):
         self.refresh()
         self.tree.grab_focus()
         self.timer = GLib.timeout_add_seconds(2, self.poll)
-        # Shared folders in Windows guests, set up by themselves (winshares).
+        # Through the guest agents, every few seconds: shared folders in
+        # Windows set up by themselves (winshares), and the discs of a
+        # finished Windows by itself ejected (firstsetup).
         self.shares = winshares.Watcher()
+        self.setups = firstsetup.Watcher()
         self.shares_busy = False
         self.shares_timer = GLib.timeout_add_seconds(5, self.check_shares)
 
@@ -474,7 +477,7 @@ class Window(Gtk.ApplicationWindow):
         GLib.timeout_add_seconds(1, press)
         self.refresh(domain.UUIDString())
         announce(self, f"{domain.name()} is installing Windows by itself. This takes about 20 to 40 minutes. "
-                       "NVDA starts talking at the first sign-in.")
+                       "NVDA starts talking at the first sign-in; then the setup discs are ejected.")
 
     def clone(self):
         domain = self.selected()
@@ -527,8 +530,8 @@ class Window(Gtk.ApplicationWindow):
         self.check_shares()
 
     def check_shares(self):
-        """Every few seconds: the watcher's work (guest agent calls, which
-        may wait) in a thread, its words announced here."""
+        """Every few seconds: the watchers' work (guest agent calls, which
+        may wait) in a thread, their words announced here."""
         if self.shares_busy:
             return True
         self.shares_busy = True
@@ -537,18 +540,28 @@ class Window(Gtk.ApplicationWindow):
         def work():
             try:
                 domains = [d for d in machines.managed(self.conn) if d.isActive()]
+                setups = self.setups.step(domains)
                 events = self.shares.step(domains)
             except libvirt.libvirtError:
-                events = []
-            GLib.idle_add(self.shares_said, events)
+                setups, events = [], []
+            GLib.idle_add(self.shares_said, events, setups)
         threading.Thread(target=work, daemon=True).start()
         return True
 
-    def shares_said(self, events):
+    def shares_said(self, events, setups=()):
         self.shares_busy = False
-        if events and self.shares_timer is not None:
+        if self.shares_timer is None:
+            return False
+        texts = [text for _state, text in events]
+        for _state, summary, body in setups:
+            # A finished Windows by itself: a notification, so the person
+            # hears which discs were ejected also while they are in the
+            # machine's screen or in another program.
+            if not notify(summary, body):
+                texts.append(f"{summary}. {body}")
+        if texts:
             # One announcement, so the screen reader does not cut one off.
-            announce(self, " ".join(text for _state, text in events))
+            announce(self, " ".join(texts))
         return False
 
     def export(self):

@@ -9,8 +9,11 @@ folders, D-Bus, libvirt session and hidden display; no sound).
 
     tests/windows-shares-test.sh WINDOWS.iso
 
-What it checks, with the program's own code (the watcher the window
+What it checks, with the program's own code (the watchers the window
 runs every five seconds), and Windows downloading for real:
+ 0. (When Windows is installed anew.) Once the first sign-in script has
+    set up NVDA, every disc is ejected, at once and in the saved
+    settings, and the setup disc with the password is deleted.
  1. A virtiofs folder added while the machine is off marks it; after the
     start Windows downloads and installs WinFsp, starts the VirtIO-FS
     service, and the folder is drive Z:, read and written from both sides.
@@ -21,8 +24,9 @@ runs every five seconds), and Windows downloading for real:
     tools are downloaded too, and the folders come back.
  4. Both folders removed: the drives go away.
 
-SVM_WIN_KEEP (default /tmp/svm-windows-keep) keeps the installed disk
-between runs; delete that folder to install Windows anew.
+The installed Windows is deleted with the private test world at the end.
+SVM_WIN_KEEP=/tmp/svm-windows-keep keeps it there for the next run
+(about 16 GB); delete that folder to get the space back.
 """
 import faulthandler
 import os
@@ -35,14 +39,14 @@ from pathlib import Path
 
 import libvirt
 
-from sonavm import host, machines, winshares
+from sonavm import firstsetup, host, machines, winshares
 from sonavm import machinexml as mx
 
 faulthandler.register(signal.SIGUSR1)
 FAILED = []
 BASE = Path(os.environ.get("SVM_TEST_DIR", "/nonexistent"))
 WORK = BASE / "work"
-KEEP = Path(os.environ.get("SVM_WIN_KEEP", "/tmp/svm-windows-keep"))
+KEEP = Path(os.environ.get("SVM_WIN_KEEP") or BASE / "windows")
 ISO = os.environ.get("SVM_WINDOWS_ISO", "")
 REAL_VIRTIO = Path(os.environ.get("SVM_REAL_VIRTIO", ""))
 NAME = "Shares test"
@@ -160,14 +164,32 @@ def make_machine(conn):
     if not check(wait_agent(domain, 90, "Windows Setup and the first sign-in"),
                  "Windows installs by itself and its guest agent answers"):
         stop("no guest agent after 90 minutes")
-    # The first sign-in script goes on to NVDA; let it finish first.
+    # The window's own watcher (firstsetup): once the first sign-in script
+    # has set up NVDA, every disc is ejected and the setup disc deleted.
+    setup_disc = mx.mark_get(machines.inactive_xml(domain), "setup-disc")
+    check(bool(setup_disc) and Path(setup_disc).is_file(), "the new machine has its setup disc")
+    watcher = firstsetup.Watcher()
     end = time.monotonic() + 30 * 60
-    while time.monotonic() < end:
-        code, out = ps(domain, "Get-Content C:\\Sona\\setup.log -ErrorAction SilentlyContinue | Select-Object -Last 1")
-        if "Finished" in out:
-            break
-        time.sleep(20)
-    say("  first sign-in script: " + out.strip())
+    events = []
+    while time.monotonic() < end and not events:
+        events = watcher.step([d for d in machines.managed(conn) if d.isActive()])
+        time.sleep(10)
+    for state, summary, body in events:
+        say(f"  notification ({state}): {summary}. {body}")
+    check(bool(events) and "the drivers disc" in events[0][2] and "the setup disc" in events[0][2],
+          "the notification names the discs that were ejected")
+    check([e[0] for e in events] == ["done"], "the window says Windows setup is finished")
+    code, out = ps(domain, "Get-Content C:\\Sona\\setup.log | Select-Object -Last 3")
+    say("  first sign-in script: " + out.strip().replace("\n", " / "))
+    check("NVDA is installed and talking" in out and "Finished" in out, "it was after NVDA was set up")
+    for what, xml in (("at once", machines.live_xml(domain)), ("in the saved settings", machines.inactive_xml(domain))):
+        left = [d["path"] for d in mx.list_disks(xml, "cdrom") if d["path"]]
+        check(not left, f"every disc is ejected {what} ({left})")
+    check(not Path(setup_disc).exists(), "the setup disc, with the password, is deleted")
+    check(Path(ISO).is_file(), "the Windows installer ISO itself is left alone")
+    check(mx.mark_get(machines.inactive_xml(domain), "unattended") == "done", "the machine is marked done")
+    code, out = ps(domain, "@(Get-CimInstance Win32_CDROMDrive | Where-Object MediaLoaded).Count")
+    check(out.strip() == "0", f"Windows sees no disc in any drive ({out.strip()})")
     shut_down(domain)
     KEEP.mkdir(parents=True, exist_ok=True)
     root = machines.inactive_xml(domain)
