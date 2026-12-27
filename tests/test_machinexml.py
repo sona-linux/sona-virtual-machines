@@ -859,5 +859,44 @@ class UsbChoices(unittest.TestCase):
         self.assertEqual(usbpopup.describe(Broken()), ("A USB device", ""))
 
 
+class ThinDisks(unittest.TestCase):
+    """Disks start small and give back the space of deleted files."""
+
+    def test_new_machine_disks_give_space_back(self):
+        root = machine(os="windows", disks=[("/b.raw", "raw", None)], iso="/w.iso")
+        disks = mx.list_disks(root)
+        self.assertEqual([d["discard"] for d in disks], ["unmap", "unmap"])
+        self.assertEqual([d["discard"] for d in mx.list_disks(root, "cdrom")], ["default"])
+        self.assertEqual(mx.mark_get(root, "thin-disks"), "yes")
+        self.assertFalse(mx.thin_upgrade(root))
+
+    def test_added_disks(self):
+        root = machine()
+        target = mx.add_disk(root, "/c.qcow2")
+        self.assertEqual(mx.find_disk(root, target).find("driver").get("discard"), "unmap")
+        target = mx.add_disk(root, "/r.qcow2", readonly=True)
+        self.assertIsNone(mx.find_disk(root, target).find("driver").get("discard"))
+        target = mx.add_disk(root, "/i.qcow2", discard="ignore")
+        self.assertEqual(mx.find_disk(root, target).find("driver").get("discard"), "ignore")
+
+    def test_old_machine_upgraded_once(self):
+        root = mx.parse("""<domain type='kvm'><name>old</name><devices>
+          <disk type='file' device='disk'><driver name='qemu' type='qcow2'/>
+            <source file='/a.qcow2'/><target dev='vda' bus='virtio'/></disk>
+          <disk type='file' device='disk'><driver name='qemu' type='qcow2' discard='ignore'/>
+            <source file='/b.qcow2'/><target dev='vdb' bus='virtio'/></disk>
+          <disk type='file' device='disk'><driver name='qemu' type='qcow2'/>
+            <source file='/c.qcow2'/><target dev='vdc' bus='virtio'/><readonly/></disk>
+          <disk type='file' device='cdrom'><driver name='qemu' type='raw'/>
+            <source file='/d.iso'/><target dev='sda' bus='sata'/><readonly/></disk>
+        </devices></domain>""")
+        self.assertTrue(mx.thin_upgrade(root))
+        self.assertEqual([d["discard"] for d in mx.list_disks(root)], ["unmap", "ignore", "default"])
+        self.assertEqual(mx.list_disks(root, "cdrom")[0]["discard"], "default")
+        mx.update_disk(root, "vda", {"discard": "default"})
+        self.assertFalse(mx.thin_upgrade(root))
+        self.assertEqual(mx.list_disks(root)[0]["discard"], "default")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

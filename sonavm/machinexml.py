@@ -27,7 +27,7 @@ DISK_FORMATS = [("qcow2", "QCOW2 (grows as needed, snapshots)"), ("raw", "Raw")]
 CACHE_MODES = [("default", "Default"), ("none", "None"), ("writeback", "Write back"),
                ("writethrough", "Write through"), ("directsync", "Direct sync"),
                ("unsafe", "Unsafe (fast, may lose data)")]
-DISCARD_MODES = [("default", "Default"), ("unmap", "Pass on (unmap)"), ("ignore", "Ignore")]
+DISCARD_MODES = [("default", "Default"), ("unmap", "Give freed space back (unmap)"), ("ignore", "Ignore")]
 NET_TYPES = [("user", "User networking (NAT, works everywhere)"),
              ("passt", "User networking with passt (port forwarding)"),
              ("network", "Libvirt virtual network"),
@@ -49,6 +49,9 @@ AUDIO_LATENCY_US = 20000
 AUDIO_TIMER_US = 5000
 MAX_CPU_ARCHES = ("aarch64", "armv7l", "riscv64")
 USB_CONTROLLERS = [("usb3", "USB 3"), ("usb2", "USB 2"), ("none", "None")]
+# SPICE USB channels: each carries one device sent from the screen
+# window. With two, a third device failed with "No free USB channel".
+USB_CHANNELS = 4
 WATCHDOG_MODELS = [("none", "None"), ("i6300esb", "Intel 6300ESB"), ("itco", "Intel iTCO (Q35 only)")]
 WATCHDOG_ACTIONS = [("reset", "Reset the machine"), ("poweroff", "Power off"),
                     ("shutdown", "Shut down"), ("pause", "Pause"), ("none", "Nothing")]
@@ -547,7 +550,12 @@ def _nvme_serial(disk):
 
 
 def add_disk(root, path, fmt="qcow2", bus="virtio", device="disk", readonly=False,
-             cache="default", discard="default"):
+             cache="default", discard=None):
+    """DISCARD None means: unmap for a disk the machine writes to, so the
+    space of files deleted inside the machine goes back to this computer
+    (as vmctl does), and nothing for discs and read-only disks."""
+    if discard is None:
+        discard = "unmap" if device == "disk" and not readonly else "default"
     target = next_target(root, bus)
     disk = ET.SubElement(devices(root), "disk", type="file", device=device)
     driver = ET.SubElement(disk, "driver", name="qemu", type=fmt)
@@ -930,14 +938,35 @@ def set_usb(root, values):
         values = dict(values, redirect=False)
     drop(dev, "redirdev")
     if values.get("redirect"):
-        for _ in range(2):
+        for _ in range(USB_CHANNELS):
             ET.SubElement(dev, "redirdev", bus="usb", type="spicevmc")
     drop(dev, "hostdev[@type='usb']")
     for vendor, product in values.get("hostdevs", []):
         host = ET.SubElement(dev, "hostdev", mode="subsystem", type="usb", managed="yes")
-        source = ET.SubElement(host, "source")
+        # Optional: the machine starts without the device when it is not
+        # plugged in, instead of not starting at all.
+        source = ET.SubElement(host, "source", startupPolicy="optional")
         ET.SubElement(source, "vendor", id=_hex(vendor))
         ET.SubElement(source, "product", id=_hex(product))
+
+
+def usb_upgrade(root):
+    """Machines made before: as many SPICE USB channels as new machines
+    get, and passed through USB devices that may be unplugged. True when
+    something changed."""
+    changed = False
+    dev = devices(root)
+    channels = dev.findall("redirdev[@type='spicevmc']")
+    if channels:
+        place = list(dev).index(channels[-1]) + 1
+        for _ in range(USB_CHANNELS - len(channels)):
+            dev.insert(place, ET.Element("redirdev", bus="usb", type="spicevmc"))
+            changed = True
+    for source in dev.findall("hostdev[@type='usb']/source"):
+        if source.find("vendor") is not None and source.get("startupPolicy") is None:
+            source.set("startupPolicy", "optional")
+            changed = True
+    return changed
 
 
 def _hex(value):
@@ -1103,7 +1132,7 @@ def new_machine(spec):
     root = ET.Element("domain", type=spec.get("virt_type", "kvm"))
     ET.SubElement(root, "name").text = name
     ET.SubElement(root, "uuid").text = spec.get("uuid") or str(uuidlib.uuid4())
-    mark(root, os=os_type)
+    mark(root, os=os_type, thin_disks="yes")
     os_node = ET.SubElement(root, "os")
     ET.SubElement(os_node, "type", arch=arch, machine=spec.get("machine") or default_machine(arch)).text = "hvm"
     features = ET.SubElement(root, "features")
@@ -1242,6 +1271,24 @@ SNAPSHOT_STATES = {"running": "Running", "shutoff": "Powered off", "paused": "Pa
 
 
 # Keeping store paths alive --------------------------------------------
+
+def thin_upgrade(root):
+    """Machines made before disks gave freed space back: set discard to
+    unmap on each disk file the machine writes to that has no discard
+    setting yet. Done once (the mark thin-disks), so a disk set back to
+    Default in Settings stays so. Returns True when something changed."""
+    if mark_get(root, "thin-disks") == "yes":
+        return False
+    for disk in root.findall("devices/disk"):
+        driver = disk.find("driver")
+        if (disk.get("device") or "disk") != "disk" or disk.get("type", "file") != "file" or \
+                disk.find("readonly") is not None or driver is None or driver.get("discard"):
+            continue
+        if driver.get("type", "raw") in ("qcow2", "raw"):
+            driver.set("discard", "unmap")
+    mark(root, thin_disks="yes")
+    return True
+
 
 def refresh_paths(root, find_emulator, find_loader, stale):
     """After an update the QEMU and firmware files move (on NixOS they

@@ -6,7 +6,7 @@ import threading
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, GObject, Gtk  # noqa: E402
+from gi.repository import Gio, GLib, GObject, Gtk  # noqa: E402
 
 APP = "Sona Virtual Machines"
 
@@ -21,6 +21,25 @@ def announce(widget, text):
     obj = (toplevel or widget).get_accessible() if (toplevel or widget) else None
     if obj is not None and GObject.signal_lookup("announcement", obj.__gtype__):
         obj.emit("announcement", text)
+
+
+def notify(summary, body=""):
+    """A desktop notification (org.freedesktop.Notifications). On Sona the
+    screen reader, Linda, speaks it as "Sona Virtual Machines: summary.
+    body" whatever window is in front, and it stays in the Notifications
+    list; elsewhere the desktop shows it. Returns False when no
+    notification service took it, so the caller can announce instead."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        hints = {"desktop-entry": GLib.Variant("s", "sona-virtual-machines"),
+                 "urgency": GLib.Variant("y", 1)}
+        bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                      "org.freedesktop.Notifications", "Notify",
+                      GLib.Variant("(susssasa{sv}i)", (APP, 0, "computer", summary, body, [], hints, -1)),
+                      GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 3000, None)
+        return True
+    except GLib.Error:
+        return False
 
 
 def name(widget, text):

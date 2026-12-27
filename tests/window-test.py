@@ -441,7 +441,13 @@ def run_steps(conn, since, shared):
     key("alt+f")
     check(wait(lambda: state(domain) == "off", 30), "forced off again, for the shared folder")
 
-    # 5. A shared folder, in Settings.
+    # 5. A shared folder, in Settings. The machine is called a Windows
+    # machine first, so saving the folder must mark it for the setup in
+    # Windows (sonavm/winshares.py); the small Linux in it does not care.
+    marker = "metadata/{urn:sona:virtual-machines}machine"
+    root = ET.fromstring(domain.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
+    root.find(marker).set("os", "windows11")
+    conn.defineXML(ET.tostring(root, encoding="unicode"))
     t = time.time()
     key("alt+Return")
     check(focused("General", t), f"Alt+Enter opens Settings, on General ({last_focus()})")
@@ -472,6 +478,14 @@ def run_steps(conn, since, shared):
                 for fs in root.findall("devices/filesystem")]
     check(wait(lambda: shares() == [(str(shared), "hostshare")], 20), f"Control+S saves it ({shares()})")
     check(root.find("memoryBacking/access") is not None, "with shared memory for virtiofs")
+    check(root.find(marker).get("shares-setup") == "pending",
+          "saving a virtiofs folder of a Windows machine marks it for the setup in Windows")
+    t = time.time()
+    key("alt+m")
+    key("h")
+    check(said("are set up in Windows when it runs", t),
+          "Machine, Set up shared folders in Windows says when it happens")
+    root = ET.fromstring(domain.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
 
     # The machine gets a very small Linux (as if one were installed in
     # it): its kernel and initrd, started directly.

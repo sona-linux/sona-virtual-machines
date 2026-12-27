@@ -10,6 +10,14 @@ It uses libvirt's session service (qemu:///session): the machines are
 your own, run as you, and need no administrator password. Their disks
 are in ~/.local/share/sona-virtual-machines/disks.
 
+A disk is not made at its full size. It takes only the space the
+machine has written and grows as the machine writes more, up to the
+size you gave. When files are deleted inside the machine, their space
+goes back to this computer too (Discard: Give freed space back). Windows
+and Linux do this by themselves. Machines made before this get the
+setting at their next start, once; a disk you set back to Default in
+Settings stays so.
+
 
 WHAT IT DOES
 
@@ -18,7 +26,11 @@ WHAT IT DOES
   RISC-V, POWER and IBM Z.
 - Windows by itself: a new Windows machine can install Windows with
   nobody at the screen, then download NVDA and start it at the first
-  sign-in, so it talks.
+  sign-in, so it talks. Then the Windows installer disc, the drivers disc
+  and the setup disc are ejected, and the setup disc, which holds the
+  Windows password, is deleted. A notification says which discs were
+  ejected; on Sona, Linda speaks it whatever window is in front, and it
+  stays in the Notifications list.
 - The Windows drivers disc (virtio-win) is downloaded once and put in a
   second drive, for the drivers and the guest agent.
 - The guest's screen in the window (SPICE or VNC), with its sound,
@@ -33,9 +45,23 @@ WHAT IT DOES
   TPM, disks, CD and DVD drives, network (with ports from this computer
   to the guest), display, sound and microphone, USB, shared folders
   (virtiofs or 9p), and other devices.
+- Shared folders in Windows set themselves up: when a virtiofs shared
+  folder is added to a Windows machine, Windows downloads and installs
+  WinFsp, and the virtio-win guest tools if they are missing, through
+  the guest agent, once the machine runs. WinFsp must be signed.
+  Then it starts the VirtIO-FS service, and each folder is a drive,
+  from Z: down, at every start of Windows. You hear when it is ready.
+  Machine, Set up shared folders in Windows does it again; Windows
+  writes what happened to C:\ProgramData\Sona\shared-folders.log.
 - USB devices: when one is plugged in while a machine's screen is open,
   it asks whether the device goes to the machine, as VMware does, and
-  can remember the answer.
+  can remember the answer. A device remembered as "connect" that is
+  plugged in already is connected when the screen opens. Up to four
+  devices at once go from the screen to a machine. Devices passed
+  through in Settings, USB, are left out when they are not plugged in
+  (the machine starts and says so); when this computer does not let
+  you open one, the machine is not started and the message names the
+  device and the udev rule that allows it.
 - Clone, rename, delete, export a disk (for VMware, VirtualBox or
   Hyper-V), and import a VMware machine (.vmx), an OVA file or a disk
   image.
@@ -131,12 +157,32 @@ TESTS
 
 - tests/test_machinexml.py: the machine settings, without libvirt. The
   Nix build runs it.
+- tests/test_winshares.py: shared folders in Windows, with a stand-in
+  guest agent. The Nix build runs it. With PowerShell (pwsh) on PATH it
+  also checks the script for Windows with PowerShell's own parser.
+- tests/test_firstsetup.py: ejecting the discs when Windows by itself
+  is finished, with the same stand-in. The Nix build runs it.
+- tests/windows-shares-test.sh WINDOWS.iso: the same in a real Windows
+  11 in the private test world (below). It installs Windows by itself
+  (30 to 60 minutes; the installed disk is deleted at the end, unless
+  SVM_WIN_KEEP=/tmp/svm-windows-keep keeps it for the next run; the
+  install checks that the
+  discs are ejected and the setup disc deleted when NVDA is set up),
+  then adds shared folders
+  while the machine is off and while it runs, and checks that Windows
+  downloads WinFsp and the guest tools itself and that the drives work
+  from both sides and come back after a restart.
+- tests/test_usb.py: USB channels, passed through devices that are
+  unplugged or not allowed, and remembered devices. The Nix build runs
+  it.
 - tests/run-integration.sh: builds the program, then makes machines with
   every setting, starts small ones, and drives every action and the
   window, in a private test world (tests/private-env.sh): its own home
   folder, D-Bus, libvirt session and hidden display, and no sound. It
   never touches your own machines. SVM_TEST_DIR (under /tmp) and
-  SVM_TEST_DISPLAY choose its folder and display number.
+  SVM_TEST_DISPLAY choose its folder and display number. At the end the
+  folder, with the test machines and their disks, is deleted to give
+  the space back; SVM_KEEP_TEST_DIR=1 keeps it.
 - tests/window-test.sh: the window itself, used by its keys and read
   through the accessibility bus, in the same private world: a new
   machine, starting it, a snapshot taken and put back, and a shared

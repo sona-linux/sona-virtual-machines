@@ -4,6 +4,7 @@ import os
 import signal
 import socket
 import sys
+import traceback
 
 import gi
 
@@ -13,10 +14,10 @@ from gi.repository import Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 import libvirt  # noqa: E402
 
-from . import VERSION, dialogs, machines, usbpopup  # noqa: E402
+from . import VERSION, dialogs, firstsetup, machines, usbpopup, winshares  # noqa: E402
 from . import machinexml as mx  # noqa: E402
 from .settings import SettingsWindow  # noqa: E402
-from .ui import APP, announce, confirm, error, message, name  # noqa: E402
+from .ui import APP, announce, confirm, error, message, name, notify  # noqa: E402
 
 try:
     gi.require_version("SpiceClientGLib", "2.0")
@@ -123,6 +124,13 @@ class Window(Gtk.ApplicationWindow):
         self.refresh()
         self.tree.grab_focus()
         self.timer = GLib.timeout_add_seconds(2, self.poll)
+        # Through the guest agents, every few seconds: shared folders in
+        # Windows set up by themselves (winshares), and the discs of a
+        # finished Windows by itself ejected (firstsetup).
+        self.shares = winshares.Watcher()
+        self.setups = firstsetup.Watcher()
+        self.shares_busy = False
+        self.shares_timer = GLib.timeout_add_seconds(5, self.check_shares)
 
     # Building ----------------------------------------------------------
 
@@ -190,6 +198,7 @@ class Window(Gtk.ApplicationWindow):
         self.menu_item(m, "_Rename", self.rename, Gdk.KEY_F2, 0, "rename")
         self.menu_item(m, "E_xport disk", self.export, None, 0, "export")
         self.menu_item(m, "_Insert Windows drivers disc", self.drivers_disc, None, 0, "drivers")
+        self.menu_item(m, "Set up s_hared folders in Windows", self.setup_shares, None, 0, "shares")
         auto = Gtk.CheckMenuItem.new_with_mnemonic("Start automatically _when the service starts")
         self.autostart_handler = auto.connect("toggled", lambda *_: self.toggle_autostart())
         m.append(auto)
@@ -328,7 +337,7 @@ class Window(Gtk.ApplicationWindow):
                  "shutdown": state == "Running", "reboot": state == "Running",
                  "reset": state in ("Running", "Paused"), "destroy": state in ACTIVE,
                  "save": state in ("Running", "Paused"), "discard": state == "Saved",
-                 "keys": state == "Running", "settings": have, "info": have, "drivers": have,
+                 "keys": state == "Running", "settings": have, "info": have, "drivers": have, "shares": have,
                  "clone": state in ("Powered off", "Crashed"), "rename": state in ("Powered off", "Saved", "Crashed"),
                  "export": state in ("Powered off", "Saved", "Crashed"), "autostart": have,
                  "delete": state in ("Powered off", "Saved", "Crashed"), "snap": have, "snaps": have}
@@ -365,7 +374,7 @@ class Window(Gtk.ApplicationWindow):
                 return
             saved = domain.hasManagedSaveImage(0)
             machines.start(domain.connect(), domain)
-            announce(self, f"{domain.name()} " + ("restored" if saved else "started"))
+            announce(self, machines.started_text(domain, saved))
         self.act("start", go)
 
     def power(self, what):
@@ -454,7 +463,7 @@ class Window(Gtk.ApplicationWindow):
             root = machines.inactive_xml(domain)
             mx.mark(root, unattended="started")
             machines.define(self.conn, root)
-        except (libvirt.libvirtError, OSError) as exc:
+        except (libvirt.libvirtError, ValueError, OSError) as exc:
             error(self, exc)
             return
         self.boot_presses = 25
@@ -469,7 +478,7 @@ class Window(Gtk.ApplicationWindow):
         GLib.timeout_add_seconds(1, press)
         self.refresh(domain.UUIDString())
         announce(self, f"{domain.name()} is installing Windows by itself. This takes about 20 to 40 minutes. "
-                       "NVDA starts talking at the first sign-in.")
+                       "NVDA starts talking at the first sign-in; then the setup discs are ejected.")
 
     def clone(self):
         domain = self.selected()
@@ -491,6 +500,76 @@ class Window(Gtk.ApplicationWindow):
             dialogs.insert_drivers_disc(self, domain.connect(), domain)
             self.refresh(domain.UUIDString())
             self.tree.grab_focus()
+
+    def setup_shares(self):
+        """Machine, Set up shared folders in Windows: run the setup in
+        Windows again (winshares), at once if the machine runs."""
+        domain = self.selected()
+        if domain is None:
+            return
+        if machines.kind_of(domain) != "session":
+            message(self, "vmctl sets up the shared folders of its own machines: sudo vmctl share setup NAME.")
+            return
+        try:
+            root = machines.inactive_xml(domain)
+            if not winshares.is_windows(root):
+                message(self, f"{domain.name()} is not a Windows machine. Its system type is in Settings, General.")
+                return
+            winshares.set_pending(root)
+            machines.define(domain.connect(), root)
+        except (libvirt.libvirtError, ValueError) as exc:
+            error(self, exc)
+            return
+        self.shares.forget(domain.UUIDString())
+        count = len(winshares.tags(root))
+        what = "taken away" if not count else "set up"
+        if domain.isActive():
+            announce(self, f"The shared folders of {domain.name()} are {what} in Windows as soon as its guest "
+                           "agent answers.")
+        else:
+            announce(self, f"The shared folders of {domain.name()} are {what} in Windows when it runs.")
+        self.check_shares()
+
+    def check_shares(self):
+        """Every few seconds: the watchers' work (guest agent calls, which
+        may wait) in a thread, their words announced here."""
+        if self.shares_busy:
+            return True
+        self.shares_busy = True
+        import threading
+
+        def work():
+            try:
+                domains = [d for d in machines.managed(self.conn) if d.isActive()]
+                setups = self.setups.step(domains)
+                events = self.shares.step(domains)
+            except libvirt.libvirtError:
+                setups, events = [], []
+            except Exception:  # noqa: BLE001
+                # Something unexpected from a guest must not end this for
+                # good: shares_busy would stay set, and nothing be set up
+                # or ejected until the program is started again.
+                traceback.print_exc()
+                setups, events = [], []
+            GLib.idle_add(self.shares_said, events, setups)
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def shares_said(self, events, setups=()):
+        self.shares_busy = False
+        if self.shares_timer is None:
+            return False
+        texts = [text for _state, text in events]
+        for _state, summary, body in setups:
+            # A finished Windows by itself: a notification, so the person
+            # hears which discs were ejected also while they are in the
+            # machine's screen or in another program.
+            if not notify(summary, body):
+                texts.append(f"{summary}. {body}")
+        if texts:
+            # One announcement, so the screen reader does not cut one off.
+            announce(self, " ".join(texts))
+        return False
 
     def export(self):
         domain = self.selected()
@@ -553,7 +632,7 @@ class Window(Gtk.ApplicationWindow):
             if not domain.isActive():
                 saved = domain.hasManagedSaveImage(0)
                 domain = machines.start(domain.connect(), domain)
-                announce(self, f"{domain.name()} " + ("restored" if saved else "started"))
+                announce(self, machines.started_text(domain, saved))
             root = machines.live_xml(domain)
             graphics = root.find("devices/graphics")
             if graphics is None:
@@ -687,6 +766,11 @@ class Window(Gtk.ApplicationWindow):
         if manager is not self.usb_manager or self.session is None or self.guest_domain is None:
             return
         if GLib.get_monotonic_time() < self.usb_quiet_until:
+            # The devices plugged in already, reported as the screen opens:
+            # nothing is asked, but one the person chose to always send to
+            # this machine goes to it now. (Not through get_devices(): the
+            # list it gives made GLib free memory twice.)
+            GLib.idle_add(self.connect_remembered, manager, device)
             return
         # Asked after the signal is done, not inside it.
         GLib.idle_add(self.ask_usb, manager, device)
@@ -720,9 +804,23 @@ class Window(Gtk.ApplicationWindow):
             announce(self, f"{label} connected to {machine_name}.")
         except GLib.Error as exc:
             text = f"{label} could not be connected to {machine_name}: {exc.message}"
-            if any(word in exc.message.lower() for word in ("permission", "access", "denied", "acl")):
-                text += " " + usbpopup.PERMISSION_HELP
-            error(self, text)
+            extra = usbpopup.help_for(exc.message)
+            error(self, f"{text} {extra}" if extra else text)
+
+    def connect_remembered(self, manager, device):
+        """A device plugged in already when the screen opened: connected
+        if it was remembered as "connect" for this machine."""
+        if manager is not self.usb_manager or self.session is None or self.guest_domain is None:
+            return False
+        machine_id, machine_name = self.guest_domain.UUIDString(), self.guest_domain.name()
+        for device, label in usbpopup.to_connect(machine_id, [device], connected=manager.is_device_connected):
+            try:
+                manager.can_redirect_device(device)
+            except GLib.Error as exc:
+                error(self, f"{label} can't be connected to {machine_name}: {exc.message}")
+                continue
+            manager.connect_device_async(device, None, self.on_usb_connected, (label, machine_name))
+        return False
 
     def usb_devices(self):
         if self.session is None or SpiceClientGtk is None:
@@ -904,7 +1002,7 @@ class Window(Gtk.ApplicationWindow):
                                  "then shut the machine down and start it again.")
             if not domain.isActive():
                 domain = machines.start(domain.connect(), domain)
-                announce(self, f"{domain.name()} started")
+                announce(self, machines.started_text(domain))
             elif mx.parse(domain.XMLDesc(0)).find("devices/console") is None:
                 raise ValueError("The serial console was added after this machine started. Shut it down and "
                                  "start it again.")
@@ -956,6 +1054,8 @@ class Window(Gtk.ApplicationWindow):
 
     def on_destroy(self, *_):
         GLib.source_remove(self.timer)
+        GLib.source_remove(self.shares_timer)
+        self.shares_timer = None
         session, self.session = self.session, None
         if session:
             session.disconnect()

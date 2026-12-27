@@ -214,12 +214,71 @@ def every_setting(conn, domain):
     check(order[:2] == ["net:0", "disk:vda"], f"round trip: boot order {order}")
 
 
+# USB devices ------------------------------------------------------------
+
+def usb_devices(conn, domain):
+    """A machine made before: two SPICE USB channels, and a passed through
+    USB device that is not plugged in (dead:beef, checked to be absent).
+    Starting it brings it up to date and it starts without the device."""
+    name = domain.name()
+    absent = ("dead", "beef")
+    if absent in {(d["vendor"], d["product"]) for d in host.usb_devices()}:
+        stop("this computer really has a USB device dead:beef")
+    root = machines.inactive_xml(domain)
+    if root.find("devices/graphics[@type='spice']") is None:
+        check(False, f"{name}: has SPICE graphics for USB channels")
+        return
+    mx.set_usb(root, {"controller": "usb3", "redirect": True, "hostdevs": [absent]})
+    dev = root.find("devices")
+    for node in root.findall("devices/redirdev")[2:]:
+        dev.remove(node)
+    del root.find("devices/hostdev/source").attrib["startupPolicy"]
+    machines.define(conn, root)
+    check(len(machines.inactive_xml(domain).findall("devices/redirdev")) == 2, f"{name}: made like an older machine")
+    domain = machines.start(conn, domain)
+    check(wait(lambda: machines.state(domain) == "Running"),
+          f"{name}: starts although its passed through USB device is not plugged in")
+    for what, xml in (("saved", machines.inactive_xml(domain)), ("running", machines.live_xml(domain))):
+        count = len(xml.findall("devices/redirdev[@type='spicevmc']"))
+        check(count == mx.USB_CHANNELS, f"{name}: {count} SPICE USB channels ({what})")
+    source = machines.inactive_xml(domain).find("devices/hostdev/source")
+    check(source is not None and source.get("startupPolicy") == "optional", f"{name}: the device is optional")
+    text = machines.started_text(domain)
+    check("dead:beef" in text and "Not plugged in" in text, f"{name}: the start says so ({text})")
+    domain.destroy()
+    # Enough USB sockets for the four channels and some devices besides the
+    # tablet, on both kinds of controller, in a machine that had two.
+    several = [("dead", f"bee{n}") for n in range(4)]
+    for controller in ("usb3", "usb2"):
+        root = machines.inactive_xml(domain)
+        mx.set_usb(root, {"controller": controller, "redirect": True, "hostdevs": several})
+        for node in root.findall("devices/redirdev")[2:]:
+            root.find("devices").remove(node)
+        try:
+            machines.define(conn, root)
+            domain = machines.start(conn, domain)
+            count = len(machines.live_xml(domain).findall("devices/redirdev"))
+            check(count == mx.USB_CHANNELS, f"{name}: {controller}: {count} channels beside {len(several)} devices")
+            domain.destroy()
+        except (libvirt.libvirtError, ValueError) as exc:
+            check(False, f"{name}: {controller}: does not start with four channels and {len(several)} devices: {exc}")
+    root = machines.inactive_xml(domain)
+    mx.set_usb(root, {"controller": "usb3", "redirect": True, "hostdevs": []})
+    machines.define(conn, root)
+
+
 # 4. Running machines ---------------------------------------------------
 
 def running_machine(conn, domain):
     name = domain.name()
     domain = machines.start(conn, domain)
     check(wait(lambda: machines.state(domain) == "Running"), f"{name}: started")
+    run = Path(os.environ["XDG_RUNTIME_DIR"]) / "libvirt" / "qemu"
+    pidfiles = [p for p in run.rglob("*.pid") if p.name == f"{name}.pid"]
+    cmdline = Path(f"/proc/{pidfiles[0].read_text().strip()}/cmdline").read_bytes().decode() if pidfiles else ""
+    vda = mx.list_disks(machines.inactive_xml(domain))[0]["path"]
+    check(any(vda in arg and '"discard":"unmap"' in arg for arg in cmdline.split("\0")),
+          f"{name}: QEMU gives the space of deleted files back to this computer")
     domain.suspend()
     check(wait(lambda: machines.state(domain) == "Paused"), f"{name}: paused")
     domain.resume()
@@ -483,6 +542,8 @@ def old_machine(conn):
     root = machines.inactive_xml(domain)
     check(root.findtext("devices/emulator").startswith(str(host.links_dir())),
           "0.1 machine: QEMU path moved to the stable link at start")
+    check(mx.list_disks(root)[0]["discard"] == "unmap" and mx.list_disks(root, "cdrom")[0]["discard"] == "default",
+          "0.1 machine: its disk now gives freed space back, its disc is unchanged")
     order = [i["key"] for i in mx.get_boot_order(root) if i["enabled"]]
     check(order == ["disk:vda", "disk:sda"], f"0.1 machine: old boot list read as {order}")
     check(not mx.get_other(root)["serial"], "0.1 machine: has no serial console (Text console says so)")
@@ -1425,6 +1486,7 @@ def main():
     values = mx.get_usb(root)
     mx.set_usb(root, dict(values, hostdevs=[]))
     machines.define(conn, root)
+    usb_devices(conn, made["pc"])
     running_machine(conn, made["linux"])
     uefi_snapshot(conn, made["win11"])
     for key in ("i686", "aarch64", "riscv64", "ppc64le", "s390x", "pc"):
