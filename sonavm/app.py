@@ -13,7 +13,7 @@ from gi.repository import Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 import libvirt  # noqa: E402
 
-from . import VERSION, dialogs, machines, usbpopup  # noqa: E402
+from . import VERSION, dialogs, machines, usbpopup, winshares  # noqa: E402
 from . import machinexml as mx  # noqa: E402
 from .settings import SettingsWindow  # noqa: E402
 from .ui import APP, announce, confirm, error, message, name  # noqa: E402
@@ -123,6 +123,10 @@ class Window(Gtk.ApplicationWindow):
         self.refresh()
         self.tree.grab_focus()
         self.timer = GLib.timeout_add_seconds(2, self.poll)
+        # Shared folders in Windows guests, set up by themselves (winshares).
+        self.shares = winshares.Watcher()
+        self.shares_busy = False
+        self.shares_timer = GLib.timeout_add_seconds(5, self.check_shares)
 
     # Building ----------------------------------------------------------
 
@@ -190,6 +194,7 @@ class Window(Gtk.ApplicationWindow):
         self.menu_item(m, "_Rename", self.rename, Gdk.KEY_F2, 0, "rename")
         self.menu_item(m, "E_xport disk", self.export, None, 0, "export")
         self.menu_item(m, "_Insert Windows drivers disc", self.drivers_disc, None, 0, "drivers")
+        self.menu_item(m, "Set up s_hared folders in Windows", self.setup_shares, None, 0, "shares")
         auto = Gtk.CheckMenuItem.new_with_mnemonic("Start automatically _when the service starts")
         self.autostart_handler = auto.connect("toggled", lambda *_: self.toggle_autostart())
         m.append(auto)
@@ -328,7 +333,7 @@ class Window(Gtk.ApplicationWindow):
                  "shutdown": state == "Running", "reboot": state == "Running",
                  "reset": state in ("Running", "Paused"), "destroy": state in ACTIVE,
                  "save": state in ("Running", "Paused"), "discard": state == "Saved",
-                 "keys": state == "Running", "settings": have, "info": have, "drivers": have,
+                 "keys": state == "Running", "settings": have, "info": have, "drivers": have, "shares": have,
                  "clone": state in ("Powered off", "Crashed"), "rename": state in ("Powered off", "Saved", "Crashed"),
                  "export": state in ("Powered off", "Saved", "Crashed"), "autostart": have,
                  "delete": state in ("Powered off", "Saved", "Crashed"), "snap": have, "snaps": have}
@@ -491,6 +496,60 @@ class Window(Gtk.ApplicationWindow):
             dialogs.insert_drivers_disc(self, domain.connect(), domain)
             self.refresh(domain.UUIDString())
             self.tree.grab_focus()
+
+    def setup_shares(self):
+        """Machine, Set up shared folders in Windows: run the setup in
+        Windows again (winshares), at once if the machine runs."""
+        domain = self.selected()
+        if domain is None:
+            return
+        if machines.kind_of(domain) != "session":
+            message(self, "vmctl sets up the shared folders of its own machines: sudo vmctl share setup NAME.")
+            return
+        try:
+            root = machines.inactive_xml(domain)
+            if not winshares.is_windows(root):
+                message(self, f"{domain.name()} is not a Windows machine. Its system type is in Settings, General.")
+                return
+            winshares.set_pending(root)
+            machines.define(domain.connect(), root)
+        except (libvirt.libvirtError, ValueError) as exc:
+            error(self, exc)
+            return
+        self.shares.forget(domain.UUIDString())
+        count = len(winshares.tags(root))
+        what = "taken away" if not count else "set up"
+        if domain.isActive():
+            announce(self, f"The shared folders of {domain.name()} are {what} in Windows as soon as its guest "
+                           "agent answers.")
+        else:
+            announce(self, f"The shared folders of {domain.name()} are {what} in Windows when it runs.")
+        self.check_shares()
+
+    def check_shares(self):
+        """Every few seconds: the watcher's work (guest agent calls, which
+        may wait) in a thread, its words announced here."""
+        if self.shares_busy:
+            return True
+        self.shares_busy = True
+        import threading
+
+        def work():
+            try:
+                domains = [d for d in machines.managed(self.conn) if d.isActive()]
+                events = self.shares.step(domains)
+            except libvirt.libvirtError:
+                events = []
+            GLib.idle_add(self.shares_said, events)
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def shares_said(self, events):
+        self.shares_busy = False
+        if events and self.shares_timer is not None:
+            # One announcement, so the screen reader does not cut one off.
+            announce(self, " ".join(text for _state, text in events))
+        return False
 
     def export(self):
         domain = self.selected()
@@ -956,6 +1015,8 @@ class Window(Gtk.ApplicationWindow):
 
     def on_destroy(self, *_):
         GLib.source_remove(self.timer)
+        GLib.source_remove(self.shares_timer)
+        self.shares_timer = None
         session, self.session = self.session, None
         if session:
             session.disconnect()

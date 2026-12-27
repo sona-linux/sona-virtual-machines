@@ -33,6 +33,14 @@ WHAT IT DOES
   TPM, disks, CD and DVD drives, network (with ports from this computer
   to the guest), display, sound and microphone, USB, shared folders
   (virtiofs or 9p), and other devices.
+- Shared folders in Windows set themselves up: when a virtiofs shared
+  folder is added to a Windows machine, Windows downloads and installs
+  WinFsp, and the virtio-win guest tools if they are missing, through
+  the guest agent, once the machine runs. WinFsp must be signed.
+  Then it starts the VirtIO-FS service, and each folder is a drive,
+  from Z: down, at every start of Windows. You hear when it is ready.
+  Machine, Set up shared folders in Windows does it again; Windows
+  writes what happened to C:\ProgramData\Sona\shared-folders.log.
 - USB devices: when one is plugged in while a machine's screen is open,
   it asks whether the device goes to the machine, as VMware does, and
   can remember the answer.
@@ -131,6 +139,16 @@ TESTS
 
 - tests/test_machinexml.py: the machine settings, without libvirt. The
   Nix build runs it.
+- tests/test_winshares.py: shared folders in Windows, with a stand-in
+  guest agent. The Nix build runs it. With PowerShell (pwsh) on PATH it
+  also checks the script for Windows with PowerShell's own parser.
+- tests/windows-shares-test.sh WINDOWS.iso: the same in a real Windows
+  11 in the private test world (below). It installs Windows by itself
+  (30 to 60 minutes the first time; the installed disk is kept in
+  /tmp/svm-windows-keep for the next run), then adds shared folders
+  while the machine is off and while it runs, and checks that Windows
+  downloads WinFsp and the guest tools itself and that the drives work
+  from both sides and come back after a restart.
 - tests/run-integration.sh: builds the program, then makes machines with
   every setting, starts small ones, and drives every action and the
   window, in a private test world (tests/private-env.sh): its own home

@@ -8,7 +8,7 @@ from pathlib import Path
 import libvirt
 from gi.repository import Gdk, Gtk
 
-from . import host, machines
+from . import host, machines, winshares
 from . import machinexml as mx
 from .ui import (Form, button, choose_file, combo, confirm, error, heading, list_view, message, name,
                  nocase, note, plain, run_job, select_index, selected_index, set_combo, spin, ask, announce)
@@ -936,8 +936,10 @@ class SharesPage(Page):
         self.add(scroll, True)
         self.buttons(button("_Add shared folder", self.add_share), button("_Remove shared folder", self.remove))
         self.add(note("In a Linux guest: sudo mount -t virtiofs NAME /mnt, or for 9p: "
-                      "sudo mount -t 9p -o trans=virtio NAME /mnt. In Windows install WinFsp and the "
-                      "virtio-win guest tools, then start the VirtIO-FS service; the folder appears as a drive.",
+                      "sudo mount -t 9p -o trans=virtio NAME /mnt. In Windows choose virtiofs: once the "
+                      "machine runs and its guest agent answers, Windows downloads and installs WinFsp, and "
+                      "the virtio-win guest tools if they are missing, by itself, starts the VirtIO-FS service, and each folder "
+                      "becomes a drive, from Z: down. You hear when it is ready.",
                       focusable=True))
 
     def load(self, select=0):
@@ -1084,6 +1086,7 @@ class SettingsWindow(Gtk.Dialog):
         self.system = self.kind != "session"
         self.root = machines.inactive_xml(domain)
         mx.normalize_boot(self.root)
+        self.before = mx.copy(self.root)
         self.new_name = domain.name()
         try:
             self.autostart = bool(domain.autostart())
@@ -1284,6 +1287,10 @@ class SettingsWindow(Gtk.Dialog):
         choice = self.firmware or self.start_firmware
         if choice != self.start_firmware or self.platform_changed:
             machines.apply_firmware(self.root, choice, self.running)
+        if self.kind == "session" and winshares.needs_setup(self.before, self.root):
+            # Windows downloads and starts what the folders need by itself,
+            # once the machine runs and its guest agent answers (app.py).
+            winshares.set_pending(self.root)
         domain = machines.define(self.conn, self.root)
         if new_name != domain.name():
             machines.rename(domain, new_name)
