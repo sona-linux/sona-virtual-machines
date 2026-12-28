@@ -12,8 +12,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=${SVM_TEST_RESULT:-/tmp/svm-windows-result}
 nix-build "$here" -o "$out" >/dev/null
-export SVM_WINDOWS_ISO=$(realpath "${1:-}" 2>/dev/null || true)
+SVM_WINDOWS_ISO=$(realpath "${1:-}" 2>/dev/null || true)
+export SVM_WINDOWS_ISO
 export SVM_REAL_VIRTIO="${XDG_DATA_HOME:-$HOME/.local/share}/sona-virtual-machines/virtio-win.iso"
 export SVM_TEST_DIR=${SVM_TEST_DIR:-/tmp/svmw} SVM_TEST_DISPLAY=${SVM_TEST_DISPLAY:-94}
-export PATH="$(nix-build '<nixpkgs>' -A qemu_kvm -o "$out-qemu" 2>/dev/null)/bin:$PATH"
+qemu=$(nix-build '<nixpkgs>' -A qemu_kvm -o "$out-qemu")
+export PATH="$qemu/bin:$PATH"
 exec "$here/tests/private-env.sh" "$out/libexec/sona-virtual-machines/python" "$here/tests/windows-shares-test.py"
