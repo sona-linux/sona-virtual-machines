@@ -473,7 +473,9 @@ def rename(parent, domain):
     return False
 
 
-SHORTCUTS = """Keys in the machine list:
+SHORTCUTS = """Alt, pressed and let go by itself, or F10: the menus. Alt+F, M, P and H open File, Machine, Snapshots and Help. In a guest's screen or text console Alt goes to the guest.
+
+Keys in the machine list:
 Enter: start the machine, or open its screen.
 Control+N: new machine. Control+Shift+N: import a machine.
 Control+R: start. Control+O: open the screen. Control+T: text console.
