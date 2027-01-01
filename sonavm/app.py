@@ -43,6 +43,45 @@ ACTIVE = ("Running", "Paused", "Shutting down", "Suspended")
 STARTABLE = ("Powered off", "Saved", "Crashed")
 
 
+def alt_opens_menus(win, not_now):
+    """Alt pressed and let go, with no other key in between, opens the menu
+    bar of win at its first menu, as F10 does and as on Windows. Alt with a
+    letter, Alt+Tab, and Alt as part of a screen reader's own command do not.
+    not_now() says when Alt belongs to something else.
+    (F10 stays. The same few lines are in Sona's other programs.)"""
+    alone = [False]
+    others = (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+              | Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SUPER_MASK
+              | Gdk.ModifierType.MOD4_MASK)
+
+    def f10(time):
+        ev = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+        ev.key.window = win.get_window()
+        ev.key.keyval = Gdk.KEY_F10
+        ev.key.send_event = True
+        ev.key.time = time
+        ev.set_device(Gdk.Display.get_default().get_default_seat().get_keyboard())
+        win.emit("key-press-event", ev)
+
+    def see(_win, event):
+        # "event" comes before the window's own key handlers, so a key that
+        # one of them uses up is seen here too.
+        kind = event.type
+        if kind == Gdk.EventType.KEY_PRESS:
+            alone[0] = (event.key.keyval in (Gdk.KEY_Alt_L, Gdk.KEY_Alt_R)
+                        and not event.key.state & others)
+        elif kind == Gdk.EventType.KEY_RELEASE:
+            opens = alone[0] and event.key.keyval in (Gdk.KEY_Alt_L, Gdk.KEY_Alt_R)
+            alone[0] = False
+            if opens and not not_now():
+                f10(event.key.time)
+                return True
+        elif kind in (Gdk.EventType.FOCUS_CHANGE, Gdk.EventType.GRAB_BROKEN):
+            alone[0] = False
+        return False
+    win.connect("event", see)
+
+
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app, conn):
         super().__init__(application=app, title=APP)
@@ -156,6 +195,7 @@ class Window(Gtk.ApplicationWindow):
 
     def build_menus(self):
         bar = Gtk.MenuBar()
+        alt_opens_menus(self, self.guest_has_keys)
         name(bar, "Menu bar")
 
         def top(label):
@@ -947,6 +987,12 @@ class Window(Gtk.ApplicationWindow):
             self.toggle_fullscreen()
             return True
         return False
+
+    def guest_has_keys(self):
+        """Whether what is typed goes to the guest (its screen or its text
+        console): then a tap of Alt is for the guest, not for the menus."""
+        focus = self.get_focus()
+        return self.captured or (focus is not None and focus in (self.display, self.vnc, self.terminal))
 
     def leave_guest(self, quiet=False):
         self.captured = False
